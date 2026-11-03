@@ -47,11 +47,13 @@ Built with [Claude Code](https://claude.com/claude-code) by Anthropic
 - **Repair**: every slipped frame is rolled back into place. The missing strip is taken from the
   neighbouring frame (up to three frames away) that continues the picture best, aligned vertically and
   horizontally, matched in brightness and blended in. A leftover dark frame-line band is filled.
+At a splice (a joint in the film) a short run is replaced with the nearest clean frame of the same shot.
 - **Review before rendering**: a table of all detected runs with a before/after preview of every
   frame. Untick false alarms, tick missed slips, and correct runs by hand in the run editor:
   - click the real frame line in the *Before* picture to place the seam there,
   - move the seam of the whole run or a single frame, copy it from the previous frame,
-  - choose where the missing part comes from (automatic / previous / next frame / roll only),
+  - choose where the missing part comes from (automatic / previous / next frame / roll only / clean neighbour frame),
+  - shift a single frame up or down, for frames outside the detected runs,
   - nudge the filled part vertically and horizontally.
 
   Edits are saved next to the video (`VIDEO.s8edits.json`) and reapplied after a new analysis.
@@ -66,7 +68,7 @@ Built with [Claude Code](https://claude.com/claude-code) by Anthropic
   which removes the cast of faded film and restores contrast; the levels are smoothed over each scene so
   that the picture does not flicker. *Natural* stays close to the original, *Vivid* adds contrast and
   saturation.
-- **Side-by-side clip**: a 10-second clip with the original on the left and the result on the right,
+- **3. Side-by-side clip**: a 10-second clip with the original on the left and the result on the right,
   for checking or showing the repair.
 - **Learns from your corrections** (optional): `training/finetune_from_edits.py` fine-tunes the slip
   classifier with the runs you accepted or rejected. The personal model stays on your computer.
@@ -91,7 +93,7 @@ Requirements: Windows 10 or 11 (64-bit). A DirectX 12 GPU speeds up the classifi
    arrow keys step through the frames of the run, Page Up / Page Down move between runs. The *Repair*
    tick decides whether the run is repaired. Correct runs in the run editor when needed.
 3. Choose the picture settings (dust removal, colours); the preview shows their effect.
-   **Side-by-side clip** writes a 10-second comparison around the current frame.
+   **3. Side-by-side clip** writes a 10-second comparison around the current frame.
 4. Press **2. Repair**. The results are written next to the video:
 
    | file | content |
