@@ -90,8 +90,22 @@ pub fn frame_features(img: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// Features for the whole video (N x AH). Cached in <video>.s8analysis.bin.
-pub fn analyze(v: &VideoInfo) -> Result<Vec<Vec<f32>>> {
+/// Bins of the per-frame brightness histogram (shot-change detection).
+pub const HB: usize = 16;
+pub type Hist = [f32; HB];
+
+fn luma_hist(img: &[u8]) -> Hist {
+    let mut h = [0f32; HB];
+    for &v in img {
+        h[v as usize / 16] += 1.0;
+    }
+    let n = img.len() as f32;
+    h.iter_mut().for_each(|x| *x /= n);
+    h
+}
+
+/// Features (N x AH) and brightness histograms for the whole video. Cached in <video>.s8analysis.bin.
+pub fn analyze(v: &VideoInfo) -> Result<(Vec<Vec<f32>>, Vec<Hist>)> {
     let cache = Path::new(&v.path).with_extension("s8analysis.bin");
     if let Some(s) = read_cache(&cache, &v.path) {
         crate::log(&format!("Using the earlier analysis: {}", cache.display()));
@@ -105,6 +119,7 @@ pub fn analyze(v: &VideoInfo) -> Result<Vec<Vec<f32>>> {
         .map(|y| if v.full_range { y as u8 } else { ((y as f64 - 16.0) * 255.0 / 219.0).round().clamp(0.0, 255.0) as u8 })
         .collect();
     let mut s: Vec<Vec<f32>> = Vec::with_capacity(v.n + 16);
+    let mut hist: Vec<Hist> = Vec::with_capacity(v.n + 16);
     loop {
         crate::check_stop()?;
         let mut batch = Vec::with_capacity(256);
@@ -119,47 +134,79 @@ pub fn analyze(v: &VideoInfo) -> Result<Vec<Vec<f32>>> {
         }
         let last = batch.len() < 256;
         s.extend(batch.par_iter().map(|b| frame_features(b)).collect::<Vec<_>>());
+        hist.extend(batch.iter().map(|b| luma_hist(b)));
         crate::progress(&format!("Analysis: {} / {} frames", s.len(), v.n), s.len(), v.n.max(s.len()));
         if last {
             break;
         }
     }
-    let _ = write_cache(&cache, &s);
-    Ok(s)
+    let _ = write_cache(&cache, &s, &hist);
+    Ok((s, hist))
 }
 
-fn read_cache(p: &Path, video: &str) -> Option<Vec<Vec<f32>>> {
+fn read_cache(p: &Path, video: &str) -> Option<(Vec<Vec<f32>>, Vec<Hist>)> {
     let cm = std::fs::metadata(p).ok()?.modified().ok()?;
     if cm <= std::fs::metadata(video).ok()?.modified().ok()? {
         return None;
     }
     let b = std::fs::read(p).ok()?;
-    if b.len() < 8 || &b[..4] != b"S8A1" {
+    if b.len() < 8 || &b[..4] != b"S8A2" {
         return None;
     }
     let n = u32::from_le_bytes(b[4..8].try_into().ok()?) as usize;
-    if b.len() != 8 + n * AH * 4 {
+    if b.len() != 8 + n * (AH + HB) * 4 {
         return None;
     }
-    Some(
-        b[8..]
-            .chunks_exact(AH * 4)
-            .map(|r| r.chunks_exact(4).map(|v| f32::from_le_bytes(v.try_into().unwrap())).collect())
-            .collect(),
-    )
+    let f = |x: &[u8]| f32::from_le_bytes(x.try_into().unwrap());
+    let rows = b[8..8 + n * AH * 4].chunks_exact(AH * 4).map(|r| r.chunks_exact(4).map(f).collect()).collect();
+    let hist = b[8 + n * AH * 4..]
+        .chunks_exact(HB * 4)
+        .map(|r| {
+            let mut h = [0f32; HB];
+            for (k, x) in r.chunks_exact(4).enumerate() {
+                h[k] = f(x);
+            }
+            h
+        })
+        .collect();
+    Some((rows, hist))
 }
 
-fn write_cache(p: &Path, s: &[Vec<f32>]) -> Result<()> {
-    let mut b = Vec::with_capacity(8 + s.len() * AH * 4);
-    b.extend_from_slice(b"S8A1");
+fn write_cache(p: &Path, s: &[Vec<f32>], hist: &[Hist]) -> Result<()> {
+    let mut b = Vec::with_capacity(8 + s.len() * (AH + HB) * 4);
+    b.extend_from_slice(b"S8A2");
     b.extend_from_slice(&(s.len() as u32).to_le_bytes());
-    for r in s {
-        for v in r {
-            b.extend_from_slice(&v.to_le_bytes());
-        }
+    for v in s.iter().flatten().chain(hist.iter().flatten()) {
+        b.extend_from_slice(&v.to_le_bytes());
     }
     std::fs::write(p, b)?;
     Ok(())
+}
+
+/// Brightness-histogram change into every frame (0 = same picture, 1 = completely different).
+pub fn shot_changes(hist: &[Hist]) -> Vec<f32> {
+    (0..hist.len()).map(|t| if t == 0 { 0.0 } else { hist[t].iter().zip(&hist[t - 1]).map(|(a, b)| (a - b).abs()).sum::<f32>() / 2.0 }).collect()
+}
+
+const SPLICE_RUN: usize = 3; // a slip at a splice lasts at most this many frames
+const SPLICE_CUT: f32 = 0.17; // shot change next to the run
+
+/// A short run right before (or after) a shot change is a splice: the film jumped in the gate at
+/// the joint, and the frames show a strip of the other shot and often the splice line. Returns the
+/// clean frame of the same shot that replaces them (the frame before the run, or the one after).
+pub fn splice_source(r: &Run, change: &[f32]) -> Option<usize> {
+    let n = change.len();
+    if r.end - r.start > SPLICE_RUN || r.end >= n {
+        return None;
+    }
+    let (into, out) = (change[r.start], change[r.end]);
+    if out >= SPLICE_CUT && out >= 2.0 * into && r.start > 0 {
+        Some(r.start - 1) // the shot ends right after the run
+    } else if into >= SPLICE_CUT && into >= 2.0 * out {
+        Some(r.end) // the shot starts with the run
+    } else {
+        None
+    }
 }
 
 /// Viterbi: frame-line position over time. Moving a row at a time is cheap, a fast slide
@@ -258,11 +305,15 @@ pub struct Run {
     pub p: Option<f32>,
     /// the user changed the repair decision
     pub manual: bool,
+    /// a slip at a splice: the frames are replaced with this clean frame of the same shot
+    pub splice: Option<usize>,
 }
 
 impl Run {
     pub fn action(&self) -> &'static str {
-        if self.repair {
+        if self.repair && self.splice.is_some() {
+            "REPAIRED (splice: frames replaced)"
+        } else if self.repair {
             "REPAIRED"
         } else if self.manual {
             "skipped (by user)"
@@ -342,7 +393,7 @@ pub fn decide(
         let manual = overlaps(a, b, skip);
         let repair = (detected || overlaps(a, b, force)) && !manual;
         let position = median(&mut path[a..b].iter().map(|&v| v as f64).collect::<Vec<_>>()) as i32;
-        runs.push(Run { start: a, end: b, confidence: cf, position, repair, p, manual });
+        runs.push(Run { start: a, end: b, confidence: cf, position, repair, p, manual, splice: None });
         reference.push(refv.rem_euclid(h));
     }
     Decision { runs, reference }

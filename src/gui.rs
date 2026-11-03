@@ -476,6 +476,7 @@ impl App {
                     ui.label(r.p.map(|p| format!("{p:.2}")).unwrap_or_else(|| "-".into()));
                     ui.label(format!("{:.0} %", 100.0 * r.position as f64 / crate::analysis::AH as f64));
                     let (t, c) = match (r.repair, r.manual, r.p) {
+                        (true, _, _) if r.splice.is_some() => ("splice (frames replaced)", Color32::from_rgb(200, 160, 60)),
                         (true, true, _) => ("slip (by user)", Color32::from_rgb(90, 150, 220)),
                         (true, false, _) => ("slip", Color32::from_rgb(90, 180, 90)),
                         (false, true, _) => ("skipped by user", Color32::from_rgb(220, 150, 60)),
@@ -690,13 +691,6 @@ impl App {
             if ui.checkbox(&mut self.s.show_seam, "Show seam").changed() {
                 self.request_preview(self.frame);
             }
-            if ui
-                .add_enabled(self.job.is_none(), egui::Button::new("Side-by-side clip"))
-                .on_hover_text("Writes a 10-second clip around this frame next to the video: original on the left, result on the right")
-                .clicked()
-            {
-                self.compare_clip();
-            }
             if self.preview_job.is_some() {
                 ui.spinner();
             }
@@ -824,6 +818,13 @@ impl eframe::App for App {
                 }
                 if ui.add_enabled(!busy && self.analysis.is_some(), egui::Button::new(RichText::new("2. Repair").strong())).clicked() {
                     self.repair();
+                }
+                if ui
+                    .add_enabled(!busy && self.analysis.is_some(), egui::Button::new("3. Side-by-side clip"))
+                    .on_hover_text("Writes a 10-second clip around the current frame next to the video: original on the left, result on the right")
+                    .clicked()
+                {
+                    self.compare_clip();
                 }
                 if ui.add_enabled(busy, egui::Button::new("Stop")).clicked() {
                     crate::STOP.store(true, Ordering::Relaxed);

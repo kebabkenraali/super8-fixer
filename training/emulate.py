@@ -222,12 +222,14 @@ class Film:
 # ---------------------------------------------------------------- slips and weave
 
 def slips(n, rng):
-    """Slip (rows) for every video frame + event type: 0 none, 1 slide, 2 roll, 3 small."""
+    """Slip (rows) for every video frame + event type: 0 none, 1 slide, 2 roll, 3 small, 4 irregular.
+    Irregular: the gate moves in steps and bursts (speed changes, stops, and sometimes a second
+    jump in the middle), so the frame line is not a straight line through the event."""
     s = np.zeros(n, np.float32)
     kind = np.zeros(n, np.int8)
     t = int(rng.uniform(2, 6) * VIDEO_FPS)
     while t < n:
-        k = rng.choice([1, 2, 3], p=[0.4, 0.3, 0.3])
+        k = rng.choice([1, 2, 3, 4], p=[0.3, 0.25, 0.2, 0.25])
         length = int(rng.uniform(1, 4) * VIDEO_FPS)
         b = min(n, t + length)
         if k == 1:
@@ -237,8 +239,17 @@ def slips(n, rng):
         elif k == 2:
             v = rng.uniform(15, 120) * rng.choice([-1, 1])
             s[t:b] = (np.arange(b - t) * v) % P
-        else:
+        elif k == 3:
             s[t:b] = rng.choice([rng.uniform(15, 110), P - rng.uniform(15, 110)])   # also close to the edge
+        else:
+            # irregular: a random walk of speeds, possibly with a second step in the middle
+            m = b - t
+            speed = rng.uniform(-60, 60, size=m) * (rng.random(m) < 0.5)
+            pos = np.cumsum(speed) + rng.uniform(-P / 3, P / 3)
+            if rng.random() < 0.5:
+                cut = int(rng.integers(1, max(m, 2)))
+                pos[cut:] += rng.uniform(-80, 80)
+            s[t:b] = np.mod(pos, P)
         kind[t:b] = k
         t = b + int(rng.uniform(4, 12) * VIDEO_FPS)
     return s, kind

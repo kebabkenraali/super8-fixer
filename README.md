@@ -4,7 +4,7 @@ Repairs **frame-line slips** (framing errors) in digitized Super 8, 8 mm and oth
 **removes dust and dirt** and **restores faded colours**. A native Windows application with a graphical
 interface and a command line. Everything runs on your own computer.
 
-**[Download Super8 Fixer 1.2.0 for Windows](https://github.com/kebabkenraali/super8-fixer/releases/latest)**
+**[Download Super8 Fixer 1.3.0 for Windows](https://github.com/kebabkenraali/super8-fixer/releases/latest)**
 (64-bit zip, about 23 MB) · [all releases](https://github.com/kebabkenraali/super8-fixer/releases)
 
 When film slips in the scanner gate, the frame line (the dark gap between two film frames) slides
@@ -20,7 +20,17 @@ whole film frame again. Emulated slips made from public-domain films of the Prel
 
 Built with [Claude Code](https://claude.com/claude-code) by Anthropic
 
-## What's new in 1.2.0
+## What's new in 1.3.0
+
+- Short runs at a splice (a joint in the film, where the picture changes) are replaced with the nearest
+  clean frame of the same shot, which removes the strip of the other shot at the joint.
+- Single frames outside the detected runs can be shifted vertically by hand in the run editor, and the
+  shifts are saved with the edits.
+- The side-by-side clip (original | result, 10 s around the current frame) is in the main toolbar as
+  "3. Side-by-side clip".
+- Neighbouring frames up to three frames away are used for the missing part of a repair.
+
+## What was new in 1.2.0
 
 - The slip classifier also recognises slips close to the picture edge and slips with a thin or light
   frame line that shows only as a seam, with fewer false alarms on slip-free films.
@@ -35,7 +45,7 @@ Built with [Claude Code](https://claude.com/claude-code) by Anthropic
   tracking). A small neural network (the *slip classifier*) tells real slips from straight
   horizontal edges in the picture, such as horizons, window frames and pavement edges.
 - **Repair**: every slipped frame is rolled back into place. The missing strip is taken from the
-  neighbouring frame (up to two frames away) that continues the picture best, aligned vertically and
+  neighbouring frame (up to three frames away) that continues the picture best, aligned vertically and
   horizontally, matched in brightness and blended in. A leftover dark frame-line band is filled.
 - **Review before rendering**: a table of all detected runs with a before/after preview of every
   frame. Untick false alarms, tick missed slips, and correct runs by hand in the run editor:

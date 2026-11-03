@@ -93,6 +93,9 @@ impl RunEdit {
 struct EditFile {
     app: String,
     runs: Vec<RunEdit>,
+    /// single frames outside the tracked runs: vertical shift in video rows (+ moves the picture down)
+    #[serde(default)]
+    frame_fixes: BTreeMap<usize, i64>,
 }
 
 /// Analysis result; runs and edits can be changed before rendering.
@@ -110,6 +113,8 @@ pub struct Analysis {
     pub auto_repair: Vec<bool>,
     /// the automatic seam refinement was run
     pub refined: bool,
+    /// single-frame vertical fixes outside the tracked runs (frame -> rows)
+    pub frame_fixes: BTreeMap<usize, i64>,
     /// frames the classifier judged clearly normal: left as they are in runs ticked by the user
     pub keep: Vec<bool>,
 }
@@ -156,12 +161,35 @@ impl Analysis {
 
     /// What to do with every frame under the current decisions and edits.
     pub fn jobs(&self, assemble: bool) -> Vec<FrameJob> {
+        let mut j = self.run_jobs(assemble);
+        // single-frame fixes: a plain vertical roll of an unrecognised frame, the rest of the picture untouched
+        for (&k, &d) in &self.frame_fixes {
+            if k < j.len() {
+                j[k] = FrameJob { shift: d.rem_euclid(self.info.h as i64) as usize, fill: Fill::RollOnly, ..Default::default() };
+            }
+        }
+        j
+    }
+
+    fn run_jobs(&self, assemble: bool) -> Vec<FrameJob> {
         let mut j = vec![FrameJob::default(); self.path.len()];
         for (ri, r) in self.runs.iter().enumerate() {
             if !r.repair {
                 continue;
             }
             let e = &self.edits[ri];
+            // a splice (or a run the user set to "clean neighbour frame"): replace the frames with
+            // the nearest clean frame of the same shot
+            let auto_splice = e.fill == Fill::Auto && e.offset == 0 && e.frame_offsets.is_empty();
+            if (r.splice.is_some() && auto_splice) || e.fill == Fill::Replace {
+                let src = r.splice.unwrap_or(if r.start > 0 { r.start - 1 } else { r.end });
+                if (r.start..r.end).all(|k| src.abs_diff(k) <= NEIGHBOURS) {
+                    for k in r.start..r.end {
+                        j[k] = FrameJob { replace: Some(src as i64 - k as i64), ..Default::default() };
+                    }
+                    continue;
+                }
+            }
             for k in r.start..r.end {
                 // in a run the user ticked against the analysis, a frame the classifier judges clearly
                 // normal is not cut (unless the user set its seam)
@@ -172,6 +200,7 @@ impl Analysis {
                     shift: self.shift(ri, k),
                     fill: if assemble { e.fill } else { Fill::RollOnly },
                     nudge: (e.nudge_y, e.nudge_x),
+                    replace: None,
                 };
             }
         }
@@ -198,11 +227,11 @@ impl Analysis {
     pub fn save_edits(&self) -> Result<()> {
         let runs: Vec<RunEdit> = self.edits.iter().filter(|e| !e.is_default()).cloned().collect();
         let p = self.edit_file();
-        if runs.is_empty() {
+        if runs.is_empty() && self.frame_fixes.is_empty() {
             let _ = std::fs::remove_file(&p);
             return Ok(());
         }
-        let f = EditFile { app: format!("Super8 Fixer {}", env!("CARGO_PKG_VERSION")), runs };
+        let f = EditFile { app: format!("Super8 Fixer {}", env!("CARGO_PKG_VERSION")), runs, frame_fixes: self.frame_fixes.clone() };
         std::fs::write(&p, serde_json::to_string_pretty(&f)?)?;
         Ok(())
     }
@@ -214,6 +243,7 @@ impl Analysis {
             crate::log("The edit file could not be read; it is ignored.");
             return;
         };
+        self.frame_fixes = f.frame_fixes.iter().filter(|(k, _)| **k < self.path.len()).map(|(k, v)| (*k, *v)).collect();
         let mut used = 0;
         for saved in f.runs {
             let best = self
@@ -288,7 +318,7 @@ pub fn analyze(video: &str, a: &RepairSettings) -> Result<Analysis> {
         v.duration / 60.0,
         if v.audio { "yes" } else { "no" }
     ));
-    let s = analysis::analyze(&v)?;
+    let (s, hist) = analysis::analyze(&v)?;
     crate::log("Tracking the frame line...");
     let path = analysis::track(&s);
     let ranges = |x: &[String]| -> Result<Vec<(usize, usize)>> { x.iter().map(|r| parse_range(r, v.fps)).collect() };
@@ -329,7 +359,20 @@ pub fn analyze(video: &str, a: &RepairSettings) -> Result<Analysis> {
             }
         }
     }
-    let d = analysis::decide(&s, &path, a.threshold, &skip, &force, &model_p, a.model_threshold);
+    let mut d = analysis::decide(&s, &path, a.threshold, &skip, &force, &model_p, a.model_threshold);
+    // slips at splices are repaired by replacing the frames, whatever the classifier says
+    let change = analysis::shot_changes(&hist);
+    let mut splices = 0;
+    for r in d.runs.iter_mut() {
+        r.splice = analysis::splice_source(r, &change);
+        if r.splice.is_some() && !analysis::overlaps(r.start, r.end, &skip) {
+            r.repair = true;
+            splices += 1;
+        }
+    }
+    if splices > 0 {
+        crate::log(&format!("{splices} short runs at splices: their frames are replaced with the nearest clean frame of the same shot."));
+    }
     let n = path.len();
     let auto_repair = d.runs.iter().map(|r| r.repair).collect();
     let edits = d.runs.iter().map(RunEdit::for_run).collect();
@@ -338,7 +381,7 @@ pub fn analyze(video: &str, a: &RepairSettings) -> Result<Analysis> {
         keep[k] = p < FRAME_NORMAL;
     }
     let mut an =
-        Analysis { info: v, path, runs: d.runs, reference: d.reference, auto_adjust: vec![0; n], edits, auto_repair, refined: a.refine, keep };
+        Analysis { info: v, path, runs: d.runs, reference: d.reference, auto_adjust: vec![0; n], edits, auto_repair, refined: a.refine, keep, frame_fixes: BTreeMap::new() };
     if a.refine && !an.runs.is_empty() {
         crate::log("Refining the seam positions against neighbouring frames...");
         let jobs: Vec<(usize, usize, Vec<usize>)> = an
@@ -438,7 +481,7 @@ fn process(
         if n == 0 {
             break;
         }
-        let repaired: Vec<Vec<u8>> = if jobs[pos.min(jobs.len())..(pos + n).min(jobs.len())].iter().all(|j| j.shift == 0) {
+        let repaired: Vec<Vec<u8>> = if jobs[pos.min(jobs.len())..(pos + n).min(jobs.len())].iter().all(|j| !j.changes()) {
             (0..n).map(|d| window[NEIGHBOURS + d].clone().unwrap()).collect()
         } else {
             // at the end of the video there are no frames in the neighbour slots

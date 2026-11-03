@@ -8,7 +8,7 @@ const MAX_DY: i64 = 16; // vertical fine adjustment at the seam (px)
 const MAX_DX: i64 = 24; // horizontal weave between film frames (px)
 const FINE_DX: i64 = 6; // exact horizontal search around the coarse result (px)
 const BAND: i64 = 96; // rows of the kept part used to measure the weave of an intact neighbour
-pub const NEIGHBOURS: usize = 2; // the smaller part is fetched from at most this many video frames away
+pub const NEIGHBOURS: usize = 3; // the smaller part (or a splice replacement) comes from at most this many frames away
 const BAND_RANGE: i64 = 28; // a dark frame-line band is searched this close to the seam (px)
 const SEAM_MAX: f32 = 40.0; // largest seam blend width (px)
 
@@ -24,16 +24,19 @@ pub enum Fill {
     Next,
     /// no rebuilding: the frame is only rolled
     RollOnly,
+    /// the frames are replaced with the nearest clean frame (for a slip at a splice, at most 3 frames)
+    Replace,
 }
 
 impl Fill {
-    pub const ALL: [Fill; 4] = [Fill::Auto, Fill::Previous, Fill::Next, Fill::RollOnly];
+    pub const ALL: [Fill; 5] = [Fill::Auto, Fill::Previous, Fill::Next, Fill::RollOnly, Fill::Replace];
     pub fn label(self) -> &'static str {
         match self {
             Fill::Auto => "Automatic",
             Fill::Previous => "Previous frame",
             Fill::Next => "Next frame",
             Fill::RollOnly => "Roll only",
+            Fill::Replace => "Clean neighbour frame",
         }
     }
 }
@@ -45,6 +48,14 @@ pub struct FrameJob {
     pub fill: Fill,
     /// manual alignment correction of the filled part (dy, dx) in pixels
     pub nudge: (i64, i64),
+    /// splice: the whole frame is replaced with the frame this many positions away
+    pub replace: Option<i64>,
+}
+
+impl FrameJob {
+    pub fn changes(&self) -> bool {
+        self.shift != 0 || self.replace.is_some()
+    }
 }
 
 /// An RGB image, row by row.
@@ -231,7 +242,7 @@ pub fn repair_frame(fr: &[u8], k: Size, job: FrameJob, neighbours: &[(Option<&[u
         Fill::Auto => true,
         Fill::Previous => o < 0,
         Fill::Next => o > 0,
-        Fill::RollOnly => false,
+        Fill::RollOnly | Fill::Replace => false,
     };
     let mut cand: Vec<Candidate> = Vec::new();
     if allowed(0) {
@@ -398,6 +409,12 @@ pub fn repair_batch(frames: &[Option<Vec<u8>>], start: usize, count: usize, k: S
             let p = d + NEIGHBOURS;
             let cur = frames[p].as_ref().unwrap();
             let jb = job(i as i64);
+            if let Some(o) = jb.replace {
+                let q = p as i64 + o;
+                if let Some(Some(f)) = (q >= 0).then(|| frames.get(q as usize)).flatten() {
+                    return f.clone();
+                }
+            }
             if jb.shift == 0 {
                 return cur.clone();
             }
