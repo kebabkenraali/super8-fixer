@@ -44,7 +44,7 @@ which mean probability counts as 0.5; `export_onnx.py` copies it next to the ONN
 Use only sources that you may use (for example public-domain films); the model learns from them.
 The shipped model and its sources are described in [../MODEL_CARD.md](../MODEL_CARD.md).
 
-## Learning from your own corrections
+## Learning from your own corrections (local, private frames)
 
 After you have reviewed a film in Super8Fixer.exe (unticked false alarms, ticked missed slips):
 
@@ -52,7 +52,52 @@ After you have reviewed a film in Super8Fixer.exe (unticked false alarms, ticked
 python finetune_from_edits.py D:\films\film1.mp4 D:\films\film2.mp4 --app ..\Super8Fixer
 ```
 
-This continues training from `../models/slip_classifier.pt` with your decisions and writes
-`Super8Fixer\models\slip_classifier_personal.onnx`, which the application then uses instead of the
-shipped model. The personal model has learned from your own film: keep it for yourself.
+This reads frames from those videos and writes `Super8Fixer\models\slip_classifier_personal.onnx`,
+which the application uses instead of the shipped model. **Keep this personal model for yourself.**
 Delete the file to return to the shipped model.
+
+## Finding public 8mm/Super 8 sources (license-filtered)
+
+`fetch_ia_public.py` lists and optionally downloads Internet Archive videos, filtering to allowed
+licenses (default: PDM, CC0, CC BY, CC BY-SA) and saving `metadata.jsonl`, `metadata.csv`, and
+per-item `ia_metadata.json`.
+
+```
+python fetch_ia_public.py --query "8mm home movie mediatype:movies" --require-gauge --csv --list-only --rows 60 --max-items 25 --out D:\PUBLIC_8MM
+python fetch_ia_public.py --query "identifier:(Wildwood60s OR KodakCompilation)" --download --csv --max-mb 300 --out D:\PUBLIC_8MM
+```
+
+**Always verify each item's license on its Archive.org page and keep license metadata with any
+published model/dataset.** The script is a metadata filter, not a legal guarantee.
+
+## Privacy-safe alternative: emulate the same problem on public sources
+
+If you do **not** want private video frames in training data (and do not want to publish a model
+trained on your own video), use `emulate_from_report.py` or the all-in-one
+`teach_privacy_safe.py`. They read **only** the text repair report (and optionally
+`.s8edits.json`) — timestamps, actions, confidences, frame-line positions — and render slips with a
+similar pattern onto **public / slip-free** source footage that you provide. No pixels are read from
+your private film.
+
+```
+python emulate_from_report.py ^
+  --report "D:\films\myfilm_repair_report.txt" ^
+  --edits  "D:\films\myfilm.s8edits.json" ^
+  --videos D:\public-slipfree-sources ^
+  --out emu\myfilm_like --seed 1 --no-reference
+
+python train_emulated.py emu\myfilm_like [emu\other ...] ^
+  --negatives D:\public-slipfree-sources -o slip_classifier_ft.pt --steps 3000
+
+python export_onnx.py slip_classifier_ft.pt ..\Super8Fixer\models --name slip_classifier.onnx
+```
+
+Notes:
+- `--videos`/`--images` must point to **non-private, licensed/public** material (never your own film).
+- The report is metadata; keep the report private if you consider timing/content sensitive.
+- Training on synthetic/public data avoids embedding your private frames into the training set. A
+  classifier's weights can still carry statistical influence, but this is far safer than
+  fine-tuning on extracted private frames; do not publish `slip_classifier_personal.onnx` produced
+  by `finetune_from_edits.py`.
+- For best results, combine: public-domain emulated data (general) + a few `myfilm_like` emulated
+  runs (problem-specific) + public slip-free negatives.

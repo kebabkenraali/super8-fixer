@@ -75,6 +75,56 @@ fn roll(fr: &[u8], k: Size, s: i64) -> Vec<u8> {
     out
 }
 
+/// Experimental row alignment, switched on with the environment variable S8_ROW_ALIGN=1.
+fn row_align() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("S8_ROW_ALIGN").is_ok_and(|v| v == "1"))
+}
+
+/// Vertical drift per row (rows of offset per row away from the seam) of the candidate against the kept
+/// part: the best offset of 24-row bands near the seam is measured, and a line through the seam is fitted.
+fn drift(kept: &[u8], cand: &[u8], k: Size, s: i64, top_big: bool, dy: i64, dx: i64) -> f64 {
+    const BH: i64 = 24; // rows per measured band
+    const SEARCH: i64 = 6; // offsets tried around dy (rows)
+    let h = k.h as i64;
+    let (gk, wc) = gray(kept, k);
+    let (gc, _) = gray(cand, k);
+    let m = (MAX_DX / 4) as usize;
+    let dxq = (dx / 4).clamp(-(m as i64), m as i64);
+    let (lo, hi) = if top_big { (12, s - 16) } else { (s + 16, h - 12) };
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    let mut yb = lo;
+    while yb + BH <= hi {
+        let mut best = (f32::INFINITY, 0i64);
+        for dd in -SEARCH..=SEARCH {
+            let mut e = 0f32;
+            for y in yb..yb + BH {
+                let sy = y + dy + dd;
+                if !(0..h).contains(&sy) {
+                    e = f32::INFINITY;
+                    break;
+                }
+                for j in m..wc - m {
+                    e += (gk[y as usize * wc + j] - gc[sy as usize * wc + (j as i64 - dxq) as usize]).abs();
+                }
+            }
+            if e < best.0 {
+                best = (e, dd);
+            }
+        }
+        if best.0.is_finite() {
+            pts.push(((yb + BH / 2 - s) as f64, best.1 as f64));
+        }
+        yb += BH;
+    }
+    let sxx: f64 = pts.iter().map(|p| p.0 * p.0).sum();
+    if pts.len() < 3 || sxx <= 0.0 {
+        return 0.0;
+    }
+    let sxy: f64 = pts.iter().map(|p| p.0 * p.1).sum();
+    (sxy / sxx).clamp(-0.01, 0.01)
+}
+
 /// Gray of every fourth column.
 fn gray(img: &[u8], k: Size) -> (Vec<f32>, usize) {
     let wc = k.w.div_ceil(4);
@@ -324,9 +374,12 @@ pub fn repair_frame(fr: &[u8], k: Size, job: FrameJob, neighbours: &[(Option<&[u
     let rows: Vec<i64> = if top_big { (s..h).collect() } else { (0..s).collect() };
     let src = &cand[ci].img;
     let (w, rl) = (k.w as i64, k.w * 3);
+    // experimental: the vertical offset can drift along the frame; the drift measured in the kept part
+    // is extended linearly into the part taken from the candidate
+    let slope = if row_align() && err < SEAM_MAX { drift(&out, src, k, s, top_big, dy, dx) } else { 0.0 };
     let mut part = vec![0f32; rows.len() * rl];
     for (i, &r) in rows.iter().enumerate() {
-        let ly = (r + dy).clamp(0, h - 1) as usize;
+        let ly = ((r + dy) as f64 + slope * (r - s) as f64).round().clamp(0.0, (h - 1) as f64) as usize;
         for x in 0..k.w {
             let lx = (x as i64 - dx).rem_euclid(w) as usize;
             for c in 0..3 {

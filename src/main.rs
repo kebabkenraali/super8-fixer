@@ -118,6 +118,14 @@ Repair:
   --force 03:37-03:44    always repair runs in this range (repeatable)
   --no-model             do not use the slip classifier
   --model-threshold 0.5  classifier probability needed to repair a run
+  --model-min-confidence 0.12  minimum heuristic confidence even when the classifier accepts
+  --edge-confidence 0.55  confidence required when the classifier did not judge the run
+  --frame-normal-p 0.1   a frame is left as it is below this calibrated probability
+  --demote-normal-share 0.75  demote an auto run when this share of judged frames are normal
+  --demote-min-judged 3  minimum judged frames before demotion
+  --demote-max-p 0.7     do not demote a run at or above this mean probability
+  --splice-reject-p 0.05 reject a splice repair at or below this classifier score...
+  --splice-min-confidence 0.5  ...unless heuristic confidence reaches this
   --roll-only            only roll the frames, do not rebuild them from neighbours
   --refine               experimental: automatic seam refinement against neighbouring frames
   Edits saved in the window (VIDEO.s8edits.json) are applied automatically.
@@ -125,11 +133,14 @@ Picture:
   --no-dust              do not remove dust and dirt
   --dust-strength 1.0    dust sensitivity, 0.5 (clear spots only) .. 2.0 (also faint ones)
   --colour natural       colour restoration: off, natural or vivid
+  --no-crop              do not crop the top and bottom (auto crop is on by default)
 Compare:
   --at 05:10             centre of the clip (default: the middle of the first repaired run)
   --seconds 10           length of the clip
 Common:
   -o FILE                output file (repair)
+  --output-dir DIR       write the report, the before/after image and the repaired video into DIR
+  --preserve-aspect-ratio  scale the output back to the original aspect ratio after cropping
   --crf 16  --preset medium   x264 quality
   --cpu                  do not use the GPU";
 
@@ -144,6 +155,7 @@ fn command_line(args: Vec<String>) -> Result<()> {
         bail!("Unknown command {cmd}\n{HELP}");
     }
     let out = a.value("-o").or_else(|| a.value("--output"));
+    let output_dir = a.value("--output-dir").or_else(|| a.value("--outdir"));
     let colour = match a.value("--colour").or_else(|| a.value("--color")) {
         Some(c) => enhance::Colour::parse(&c).ok_or_else(|| anyhow!("--colour must be off, natural or vivid"))?,
         None => enhance::Colour::Natural,
@@ -157,9 +169,24 @@ fn command_line(args: Vec<String>) -> Result<()> {
         assemble: !a.flag("--roll-only"),
         refine: a.flag("--refine"),
         enhance: enhance::EnhanceSettings { dust: !a.flag("--no-dust"), dust_strength: a.number("--dust-strength", 1.0f32)?, colour },
+        auto_crop: !a.flag("--no-crop"),
+        max_crop_share: 0.10,
+        output_dir: output_dir.clone(),
+        max_crop_top_share: a.number("--max-crop-top-share", 0.10f64)?,
+        max_crop_bottom_share: a.number("--max-crop-bottom-share", 0.10f64)?,
+        preserve_aspect_ratio: !a.flag("--no-preserve-aspect-ratio"),
         crf: a.number("--crf", 16u32)?,
         preset: a.value("--preset").unwrap_or_else(|| "medium".into()),
         gpu: !a.flag("--cpu"),
+        show_seam: true,
+        frame_normal_p: a.number("--frame-normal-p", 0.1f32)?,
+        demote_normal_share: a.number("--demote-normal-share", 0.75f32)?,
+        demote_min_judged: a.number("--demote-min-judged", 3usize)?,
+        demote_max_p: a.number("--demote-max-p", 0.7f32)?,
+        splice_reject_p: a.number("--splice-reject-p", 0.05f32)?,
+        splice_min_confidence: a.number("--splice-min-confidence", 0.5f32)?,
+        model_min_confidence: a.number("--model-min-confidence", 0.12f32)?,
+        edge_confidence: a.number("--edge-confidence", 0.55f32)?,
     };
     let analyze_only = a.flag("--analyze-only");
     let at = a.value("--at");
@@ -168,17 +195,16 @@ fn command_line(args: Vec<String>) -> Result<()> {
         bail!("Unknown option {x}\n{HELP}");
     }
     let video = a.0.first().cloned().ok_or_else(|| anyhow!("the video is missing\n{HELP}"))?;
-    let stem = repair::stem(&video);
     let an = repair::analyze(&video, &rs)?;
     if cmd == "compare" {
         let centre = match at {
             Some(t) => video::parse_range(&format!("{t}-{t}"), an.info.fps)?.0,
             None => an.runs.iter().find(|r| r.repair).map(|r| (r.start + r.end) / 2).ok_or_else(|| anyhow!("no repaired runs; give --at"))?,
         };
-        repair::compare_clip(&an, &rs, centre, seconds)?;
+        repair::compare_clip(&an, &rs, centre, seconds, output_dir.as_deref().map(std::path::Path::new))?;
         return Ok(());
     }
-    let img = repair::with_suffix(&stem, "_before_after.png");
+    let img = repair::output_path(&video, output_dir.as_deref(), "_before_after.png");
     repair::before_after(&an, &img, &rs)?;
     if an.runs.iter().any(|r| r.repair) {
         log(&format!("Before/after images: {img}"));
@@ -186,7 +212,7 @@ fn command_line(args: Vec<String>) -> Result<()> {
     if analyze_only {
         return Ok(());
     }
-    let o = out.unwrap_or_else(|| repair::with_suffix(&stem, "_repaired.mp4"));
+    let o = out.unwrap_or_else(|| repair::output_path(&video, output_dir.as_deref(), "_repaired.mp4"));
     repair::render(&an, &rs, &o)?;
     Ok(())
 }
@@ -195,8 +221,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let gui = args.is_empty() || (args.len() == 1 && std::path::Path::new(&args[0]).is_file());
     if gui {
-        if let Err(e) = gui::run(args.first().cloned()) {
-            rfd::MessageDialog::new().set_title("Super8 Fixer").set_description(format!("Could not start:\n{e}")).show();
+        let need_ffmpeg = crate::video::program("ffmpeg").is_err() || crate::video::program("ffprobe").is_err();
+        if let Err(e) = gui::run(args.first().cloned(), need_ffmpeg) {
+            rfd::MessageDialog::new()
+                .set_title("Super8 Fixer")
+                .set_description(format!("Could not start:\n{e}"))
+                .show();
         }
         return;
     }
@@ -208,3 +238,4 @@ fn main() {
         std::process::exit(1);
     }
 }
+

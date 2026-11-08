@@ -8,3 +8,9 @@
 *_shifts.csv
 __pycache__/
 super8fixer_settings.json
+/training/emu/
+/training/__pycache__/
+*_personal.onnx
+*_personal.json
+*.part
+

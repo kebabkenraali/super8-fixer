@@ -1,11 +1,15 @@
 # Downloads an ffmpeg build (BtbN FFmpeg-Builds, GPL, win64) into ffmpeg\bin next to Super8Fixer.exe.
 # Usage: powershell -ExecutionPolicy Bypass -File get-ffmpeg.ps1 [target folder]
-param([string]$Target = $PSScriptRoot)
+param([string]$Target = "", [switch]$Force)
 
 $ErrorActionPreference = "Stop"
+if (-not $Target) {
+    # In a source tree the script lives in scripts\; the app folder is one level up.
+    $Target = if (Test-Path (Join-Path $PSScriptRoot "..\Cargo.toml")) { Split-Path $PSScriptRoot -Parent } else { $PSScriptRoot }
+}
 $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
 $bin = Join-Path $Target "ffmpeg\bin"
-if ((Test-Path (Join-Path $bin "ffmpeg.exe")) -and (Test-Path (Join-Path $bin "ffprobe.exe"))) {
+if (-not $Force -and (Test-Path (Join-Path $bin "ffmpeg.exe")) -and (Test-Path (Join-Path $bin "ffprobe.exe"))) {
     Write-Host "ffmpeg is already in $bin"
     exit 0
 }

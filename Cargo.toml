@@ -1,9 +1,12 @@
 [package]
 name = "super8-fixer"
-version = "1.3.0"
+version = "1.5.0"
 edition = "2024"
 description = "Repairs frame-line slips (framing errors) in digitized Super 8 / 8 mm film, removes dust and restores colours"
+authors = ["kebabkenraali"]
+license = "MIT"
 license-file = "LICENSE.md"
+repository = "https://github.com/kebabkenraali/super8-fixer"
 publish = false
 
 [[bin]]

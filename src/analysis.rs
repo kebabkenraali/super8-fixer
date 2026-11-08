@@ -307,11 +307,13 @@ pub struct Run {
     pub manual: bool,
     /// a slip at a splice: the frames are replaced with this clean frame of the same shot
     pub splice: Option<usize>,
+    /// short reason for the decision (reporting / debugging)
+    pub note: String,
 }
 
 impl Run {
-    pub fn action(&self) -> &'static str {
-        if self.repair && self.splice.is_some() {
+    pub fn action(&self) -> String {
+        let base = if self.repair && self.splice.is_some() {
             "REPAIRED (splice: frames replaced)"
         } else if self.repair {
             "REPAIRED"
@@ -319,7 +321,8 @@ impl Run {
             "skipped (by user)"
         } else {
             "skipped (not a slip)"
-        }
+        };
+        if self.note.is_empty() { base.to_string() } else { format!("{base}; {}", self.note) }
     }
 }
 
@@ -340,7 +343,8 @@ pub struct Decision {
 }
 
 /// Runs and shifts. `model_p`: classifier probability for the run (start, end); when present it
-/// decides instead of the confidence value.
+/// decides together with heuristic confidence (sanity check). When absent (e.g. near the edge),
+/// a stricter `edge_confidence` is required.
 pub fn decide(
     s: &[Vec<f32>],
     path: &[i32],
@@ -349,6 +353,8 @@ pub fn decide(
     force: &[(usize, usize)],
     model_p: &std::collections::HashMap<(usize, usize), f32>,
     model_threshold: f32,
+    model_min_confidence: f32,
+    edge_confidence: f32,
 ) -> Decision {
     let n = s.len();
     let h = AH as i32;
@@ -386,14 +392,32 @@ pub fn decide(
         let mut near: Vec<f64> = (a.saturating_sub(75)..a).chain(b..(b + 75).min(n)).filter(|&k| normal[k]).map(|k| unwrapped[k]).collect();
         let refv = if near.is_empty() { h - 7 } else { median(&mut near).round_ties_even() as i32 };
         let p = model_p.get(&(a, b)).copied();
-        let detected = match p {
-            Some(p) => p >= model_threshold,
-            None => cf >= threshold,
+        let (detected, mut note) = match p {
+            Some(pv) => {
+                let ok = pv >= model_threshold && cf >= model_min_confidence;
+                let n = if pv >= model_threshold && cf < model_min_confidence {
+                    "low heuristic confidence".into()
+                } else if pv < model_threshold {
+                    "model rejected".into()
+                } else {
+                    String::new()
+                };
+                (ok, n)
+            }
+            None => {
+                let need = threshold.max(edge_confidence);
+                let ok = cf >= need;
+                (ok, if !ok && cf >= threshold { "edge/uncertain: needs higher confidence".into() } else { String::new() })
+            }
         };
+        let forced = overlaps(a, b, force);
         let manual = overlaps(a, b, skip);
-        let repair = (detected || overlaps(a, b, force)) && !manual;
+        let repair = (detected || forced) && !manual;
+        if forced && !detected {
+            note = "forced".into();
+        }
         let position = median(&mut path[a..b].iter().map(|&v| v as f64).collect::<Vec<_>>()) as i32;
-        runs.push(Run { start: a, end: b, confidence: cf, position, repair, p, manual, splice: None });
+        runs.push(Run { start: a, end: b, confidence: cf, position, repair, p, manual, splice: None, note });
         reference.push(refv.rem_euclid(h));
     }
     Decision { runs, reference }

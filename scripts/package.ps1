@@ -5,7 +5,7 @@ param([switch]$NoBuild, [string]$Out = "")
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
-$version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+ $version = (Select-String -Path Cargo.toml -Pattern '^\s*version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }
 
 if (-not $NoBuild) { cargo build --release; if ($LASTEXITCODE) { throw "cargo build failed" } }
@@ -27,6 +27,8 @@ if ($crt) {
 
 Copy-Item "scripts\get-ffmpeg.ps1", "scripts\get-ffmpeg.cmd" $out -Force
 Copy-Item "README.md", "AUTHORS.md", "LICENSE.md", "MODEL_CARD.md", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.txt" $out -Force
+New-Item -ItemType Directory -Force "$out\assets" | Out-Null
+Copy-Item "assets\*" "$out\assets\" -Force
 New-Item -ItemType Directory -Force "$out\licenses" | Out-Null
 Copy-Item "licenses\*" "$out\licenses\" -Force
 

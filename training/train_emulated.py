@@ -5,6 +5,7 @@ The model never sees anybody's own home movies, so it can be distributed with th
 Usage:
     python emulate.py --videos sources -o emu1 --seed 1 --no-reference      (etc. with different seeds)
     python train_emulated.py emu1 emu2 emu3 -o slip_classifier.pt [--steps 3000]
+    python train_emulated.py emu1 -o ft.pt --start-from ../models/slip_classifier.pt --steps 1500 --lr 3e-4
     python export_onnx.py slip_classifier.pt ../Super8Fixer/models
 (emuN = the -o name of emulate.py; emuN.mp4 and emuN_truth.npz are needed)
 """
@@ -41,6 +42,9 @@ def main():
     ap.add_argument("--negatives", nargs="*", default=[],
                     help="original slip-free film transfers: their frames are used as negatives as they are")
     ap.add_argument("--negatives-per-video", type=int, default=400)
+    ap.add_argument("--start-from", help="continue training from this PyTorch state dict (.pt)")
+    ap.add_argument("--lr", type=float, default=0.002, help="learning rate (use a small value like 3e-4 for fine-tuning)")
+    ap.add_argument("--step-share", type=float, default=0.25, help="share of negatives that get a brightness step without a frame line")
     ap.add_argument("--ffmpeg")
     a = ap.parse_args()
     ff = find_ffmpeg(a.ffmpeg)
@@ -67,8 +71,10 @@ def main():
         raw += [f for f in frames.values() if f.std() > 8]
         print(f"{os.path.basename(v)}: {len(frames)} original frames as negatives")
     negatives = np.stack(raw) if raw else np.zeros((0, SM.MH, SM.MW, 3), np.uint8)
+    slips_arr = np.stack(slips) if slips else None
     SM.train(np.stack(normals), negatives, np.array(lines), a.steps, a.out,
-             edge=7, slips=np.stack(slips), slip_share=a.slip_share, step_share=0.25)
+             start_from=a.start_from, edge=7, slips=slips_arr, slip_share=a.slip_share,
+             step_share=a.step_share, lr=a.lr)
     print("Model saved:", a.out)
 
 

@@ -1,6 +1,9 @@
 # Model card: slip classifier
 
-File: `models/slip_classifier.onnx` (about 0.8 MB). License: CC BY-NC 4.0.
+**Author:** kebabkenraali (Super8 Fixer).  
+**Project license (application code):** MIT ([LICENSE.md](LICENSE.md)).  
+**Model license (publishable project models):** CC BY 4.0 with attribution required ([MODEL-LICENSE.md](MODEL-LICENSE.md)).  
+**Note:** Training-data sources keep their own licenses/attribution/ShareAlike terms; see provenance below. Do not distribute `*_personal.onnx` local models.
 
 ## What it does
 
@@ -86,3 +89,44 @@ No private home movies were used for training, and the model contains no images.
 - A frame line hidden by the scanner crop and a picture edge that happens to line up with it can
   still be confused. Use the run editor, or fine-tune a personal model with
   `training/finetune_from_edits.py`.
+
+## Personal local model (not for distribution)
+
+After you review a film you can teach the application your corrections with
+`training/finetune_from_edits.py` (uses private frames — keep local) or use
+`training/teach_privacy_safe.py` (uses only report/edits metadata + public sources). Keep the
+resulting `*_personal.onnx` model for yourself; `scripts/package.ps1` excludes it from distribution.
+
+## Public verified-source model (`slip_classifier_public.onnx`)
+
+`models/slip_classifier_public.onnx` (same architecture as the shipped classifier) is a model
+fine-tuned from the shipped `slip_classifier.pt` using **only synthetic/emulated training data**
+generated from the verified public Internet Archive sources listed below. It used **no private video
+frames** and **no private repair-report timing/profile metadata**. This is separate from
+`slip_classifier_personal.onnx` (private/local, report-derived workflow; not for distribution).
+
+Training (local run, 2026-11-07/08): 3×60 s emulated variants (`emulate.py --no-reference`, seeds 1–3,
+`training/emu/public_verified/e1-e3`, generated from verified public sources) + original frames from
+the **open-license verified** sources below as negatives (`--negatives-per-video 300`),
+`train_emulated.py --start-from ../models/slip_classifier.pt --steps 2000 --lr 3e-4`, exported via
+`export_onnx.py --name slip_classifier_public.onnx`. Operating-point metadata copied from the shipped
+`slip_classifier.json`.
+
+### Open-license verified sources used for publishable/public model (Internet Archive)
+
+| identifier | URL | license (from IA metadata URL) | notes |
+|---|---|---|---|
+| `KodakCompilation` | https://archive.org/details/KodakCompilation | CC0 1.0 (`publicdomain/zero/1.0`) | Metadata shows CC0 dedication. Verify on Archive.org; compilations may include third-party elements. |
+| `MickeyMouse-RunawayTrain` | https://archive.org/details/MickeyMouse-RunawayTrain | CC0 1.0 (`publicdomain/zero/1.0`) | Metadata shows CC0. Verify license/content on Archive.org. |
+| `Wildwood60s` | https://archive.org/details/Wildwood60s | CC BY-SA 3.0 | **Attribution required.** ShareAlike may apply to redistribution/adaptation of the source material; if you distribute a model/dataset derived from it, document sources and seek legal/licensing review as appropriate. Verify exact terms/attribution on Archive.org. |
+
+### Excluded from open-license publishable training
+
+| identifier | URL | reason |
+|---|---|---|
+| `cscrm_00008` | https://archive.org/details/cscrm_00008 | IA `rights` metadata states **copyright status unknown** and may be protected/restricted (see `public_8mm_sources/cscrm_00008/ia_metadata.json`). The user indicated local use was OK (2026-11-08), but **this does not constitute a verified open license**; excluded from the open-license publishable/public model build. |
+
+Source selection/filtering was done by `training/fetch_ia_public.py` +
+`public_8mm_sources/metadata.jsonl`, `ia_metadata.json`, and `public_8mm_sources/README.md`. The
+fetch script is a metadata filter, **not a legal guarantee** — verify every source on Archive.org and
+retain provenance metadata if publishing.

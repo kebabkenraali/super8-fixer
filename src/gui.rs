@@ -3,7 +3,8 @@
 //! a background thread, progress and log.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
@@ -28,7 +29,23 @@ struct Settings {
     dust: bool,
     dust_strength: f32,
     colour: Colour,
+    /// cut the top and bottom so a leftover frame line stays out of the picture
+    #[serde(default = "default_on")]
+    auto_crop: bool,
+    /// folder for the report, the before/after image and the repaired video (empty = next to the video)
+    #[serde(default)]
+    output_dir: String,
+    /// scale the output back to the original aspect ratio after cropping
+    #[serde(default = "default_on")]
+    preserve_aspect_ratio: bool,
     crf: u32,
+    /// maximum percentage of the frame height that can be auto‑cropped on one side (default 10 %)
+    #[serde(default = "default_max_share")]
+    max_crop_share: f64,
+    #[serde(default = "default_max_share")]
+    max_crop_top_share: f64,
+    #[serde(default = "default_max_share")]
+    max_crop_bottom_share: f64,
     preset: String,
     gpu: bool,
     show_seam: bool,
@@ -48,12 +65,25 @@ impl Default for Settings {
             dust: e.dust,
             dust_strength: e.dust_strength,
             colour: e.colour,
-            crf: r.crf,
-            preset: r.preset,
+            auto_crop: true,
+            output_dir: String::new(),
+             preserve_aspect_ratio: true,
+             crf: r.crf,
+             max_crop_share: 0.10,
+             max_crop_top_share: 0.10,
+             max_crop_bottom_share: 0.10,
+             preset: r.preset,
             gpu: true,
             show_seam: true,
         }
     }
+}
+
+fn default_on() -> bool {
+    true
+}
+fn default_max_share() -> f64 {
+    0.10
 }
 
 fn settings_file() -> PathBuf {
@@ -69,8 +99,22 @@ impl Settings {
             let _ = std::fs::write(settings_file(), t);
         }
     }
-    fn repair(&self) -> RepairSettings {
-        RepairSettings {
+    /// Folder for the repaired video and the side-by-side clip: the chosen folder, or the folder
+    /// of the video when none is chosen.
+    fn output_base(&self, video: &str) -> PathBuf {
+        if !self.output_dir.trim().is_empty() {
+            PathBuf::from(self.output_dir.trim())
+        } else {
+            Path::new(video).parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
+        }
+    }
+    /// The chosen output folder, or None for "next to the video".
+    fn chosen_output_dir(&self) -> Option<PathBuf> {
+        (!self.output_dir.trim().is_empty()).then(|| PathBuf::from(self.output_dir.trim()))
+    }
+    // Returns the current settings as a `RepairSettings` instance for use in the repair logic.
+    fn repair(&self) -> repair::RepairSettings {
+        repair::RepairSettings {
             threshold: self.threshold,
             use_model: self.use_model,
             model_threshold: self.model_threshold,
@@ -79,9 +123,17 @@ impl Settings {
             assemble: self.assemble,
             refine: self.refine,
             enhance: EnhanceSettings { dust: self.dust, dust_strength: self.dust_strength, colour: self.colour },
+            auto_crop: self.auto_crop,
+            preserve_aspect_ratio: self.preserve_aspect_ratio,
+            max_crop_share: self.max_crop_share,
+            max_crop_top_share: self.max_crop_top_share,
+            max_crop_bottom_share: self.max_crop_bottom_share,
+            output_dir: Some(self.output_dir.clone()),
             crf: self.crf,
             preset: self.preset.clone(),
             gpu: self.gpu,
+            show_seam: self.show_seam,
+            ..repair::RepairSettings::default()
         }
     }
 }
@@ -110,6 +162,8 @@ struct App {
     s: Settings,
     log: Arc<Mutex<Vec<String>>>,
     status: Arc<Mutex<(String, f32)>>,
+    /// an ffmpeg download is running
+    ffmpeg_downloading: Arc<AtomicBool>,
     job: Option<Receiver<JobResult>>,
     analysis: Option<Analysis>,
     selected: Option<usize>,
@@ -126,38 +180,52 @@ struct App {
     test_start: bool,
 }
 
-pub fn run(video: Option<String>) -> Result<()> {
+pub fn run(video: Option<String>, need_ffmpeg: bool) -> Result<()> {
     let viewport = egui::ViewportBuilder::default()
         .with_title("Super8 Fixer")
         .with_inner_size([1400.0, 900.0])
         .with_min_inner_size([1000.0, 640.0])
         .with_drag_and_drop(true);
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("super8fixer", options, Box::new(move |cc| Ok(Box::new(App::new(cc, video)))))
+    eframe::run_native("super8fixer", options, Box::new(move |cc| Ok(Box::new(App::new(cc, video, need_ffmpeg)))))
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 const VIDEO_TYPES: &[&str] = &["mp4", "mkv", "avi", "mov", "m4v", "webm", "mpg", "ts"];
 
-/// Downscales an RGB frame for display and marks the seam row(s) when given.
-fn display_image(rgb: &[u8], w: usize, h: usize, width: usize, seam: Option<usize>) -> egui::ColorImage {
+/// Downscales an RGB frame for display. `seam` is a dashed red row, `crop` two yellow rows
+/// (the top and bottom that auto crop will cut).
+fn display_image(rgb: &[u8], w: usize, h: usize, width: usize, seam: Option<usize>, crop: Option<(usize, usize)>) -> egui::ColorImage {
     let im = image::RgbImage::from_raw(w as u32, h as u32, rgb.to_vec()).unwrap();
     let k = (width as f64 / w as f64).min(1.0);
     let mut p = image::imageops::resize(&im, (w as f64 * k) as u32, (h as f64 * k) as u32, image::imageops::FilterType::Triangle);
-    if let Some(row) = seam {
+    let mark = |p: &mut image::RgbImage, row: usize, colour: [u8; 3]| {
+        if row >= h {
+            return;
+        }
         let y = ((row as f64 * k) as u32).min(p.height().saturating_sub(1));
         for x in 0..p.width() {
-            // dashed so that the picture under it stays visible
             if (x / 6) % 2 == 0 {
-                p.put_pixel(x, y, image::Rgb([255, 40, 40]));
+                p.put_pixel(x, y, image::Rgb(colour));
             }
+        }
+    };
+    if let Some(row) = seam {
+        mark(&mut p, row, [255, 40, 40]);
+    }
+    if let Some((top, bottom)) = crop {
+        if top > 0 {
+            mark(&mut p, top, [255, 210, 40]);
+        }
+        if bottom > 0 && h > bottom {
+            mark(&mut p, h - bottom, [255, 210, 40]);
         }
     }
     egui::ColorImage::from_rgb([p.width() as usize, p.height() as usize], p.as_raw())
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext, video: Option<String>) -> App {
+    fn new(cc: &eframe::CreationContext, video: Option<String>, need_ffmpeg: bool) -> App {
         let log = Arc::new(Mutex::new(Vec::new()));
         let status = Arc::new(Mutex::new((String::from("Ready."), 0.0f32)));
         let (l, t, ctx) = (log.clone(), status.clone(), cc.egui_ctx.clone());
@@ -180,10 +248,11 @@ impl App {
             s.video = v;
         }
         crate::log(&format!("Super8 Fixer {} - application folder {}", env!("CARGO_PKG_VERSION"), crate::video::app_dir().display()));
-        App {
+        let app = App {
             s,
             log,
             status,
+            ffmpeg_downloading: Arc::new(AtomicBool::new(false)),
             job: None,
             analysis: None,
             selected: None,
@@ -195,7 +264,84 @@ impl App {
             show: Show::All,
             to_run_end: false,
             test_start: std::env::var_os("SUPER8FIXER_TEST").is_some(),
+        };
+        if need_ffmpeg {
+            app.start_ffmpeg_download();
         }
+        app
+    }
+
+    /// Checks the installed ffmpeg against the latest BtbN build and downloads it when missing or
+    /// older. The script output is shown in the log.
+    fn start_ffmpeg_download(&self) {
+        if self.ffmpeg_downloading.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let Some(script) = crate::video::ffmpeg_script() else {
+            *self.status.lock().unwrap() = ("get-ffmpeg.ps1 was not found".into(), 0.0);
+            self.ffmpeg_downloading.store(false, Ordering::Relaxed);
+            return;
+        };
+        let dir = crate::video::app_dir();
+        let status = self.status.clone();
+        let downloading = self.ffmpeg_downloading.clone();
+        *self.status.lock().unwrap() = ("Checking the ffmpeg version...".into(), 0.0);
+        std::thread::spawn(move || {
+            let local = crate::video::ffmpeg_build_date();
+            let latest = crate::video::latest_ffmpeg_build_date();
+            let mut force = false;
+            match (local, latest) {
+                (Some(l), Some(r)) if l >= r => {
+                    crate::log(&format!("ffmpeg is up to date (build {l}, latest {r})."));
+                    *status.lock().unwrap() = ("ffmpeg is up to date.".into(), 1.0);
+                    downloading.store(false, Ordering::Relaxed);
+                    return;
+                }
+                (Some(l), Some(r)) => {
+                    crate::log(&format!("A newer ffmpeg is available (build {l} -> {r}); updating..."));
+                    force = true;
+                }
+                (Some(l), None) => {
+                    crate::log(&format!("ffmpeg is installed (build {l}); the latest version could not be checked."));
+                    *status.lock().unwrap() = ("ffmpeg is installed; update check failed.".into(), 0.5);
+                    downloading.store(false, Ordering::Relaxed);
+                    return;
+                }
+                (None, Some(r)) => crate::log(&format!("ffmpeg is missing; downloading the latest build ({r}).")),
+                (None, None) => crate::log("ffmpeg is missing; downloading the latest build."),
+            }
+            *status.lock().unwrap() = ("Downloading ffmpeg (latest build)...".into(), 0.0);
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script).arg(&dir);
+            if force {
+                cmd.arg("-Force");
+            }
+            let output = cmd.current_dir(&dir).output();
+            match output {
+                Ok(o) => {
+                    let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+                    text.push_str(&String::from_utf8_lossy(&o.stderr));
+                    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                        crate::log(line);
+                    }
+                    if o.status.success() && crate::video::program("ffmpeg").is_ok() && crate::video::program("ffprobe").is_ok() {
+                        crate::log("ffmpeg is ready.");
+                        *status.lock().unwrap() = ("ffmpeg is ready.".into(), 1.0);
+                    } else if !o.status.success() {
+                        crate::log(&format!("ffmpeg download failed (exit code {:?}).", o.status.code()));
+                        *status.lock().unwrap() = ("ffmpeg download failed. See the log.".into(), 0.0);
+                    } else {
+                        crate::log("ffmpeg download finished but ffmpeg.exe/ffprobe.exe were not found.");
+                        *status.lock().unwrap() = ("ffmpeg files were not found after the download.".into(), 0.0);
+                    }
+                }
+                Err(e) => {
+                    crate::log(&format!("Could not start the ffmpeg download: {e}"));
+                    *status.lock().unwrap() = (format!("Could not download ffmpeg: {e}"), 0.0);
+                }
+            }
+            downloading.store(false, Ordering::Relaxed);
+        });
     }
 
     fn start_job(&mut self, f: impl FnOnce() -> Result<JobResult> + Send + 'static) {
@@ -226,13 +372,19 @@ impl App {
     fn repair(&mut self) {
         let Some(an) = self.analysis.clone() else { return };
         let a = self.s.repair();
-        let stem = repair::stem(&an.info.path);
+        let out_dir = self.s.output_base(&an.info.path);
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            crate::log(&format!("Cannot use the output folder {}: {e}", out_dir.display()));
+            *self.status.lock().unwrap() = (format!("Cannot use the output folder: {e}"), 0.0);
+            return;
+        }
+        let file_stem = Path::new(&an.info.path).file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let video = an.info.path.clone();
-        let _ = crate::analysis::report(Path::new(&repair::with_suffix(&stem, "_repair_report.txt")), &an.runs, an.info.fps);
+        let _ = crate::analysis::report(&out_dir.join(format!("{file_stem}_repair_report.txt")), &an.runs, an.info.fps);
         let _ = an.save_edits();
-        crate::log(&format!("- Repair: {video}"));
+        crate::log(&format!("- Repair: {video} -> {}", out_dir.display()));
         self.start_job(move || {
-            let o = repair::with_suffix(&stem, "_repaired.mp4");
+            let o = out_dir.join(format!("{file_stem}_repaired.mp4")).to_string_lossy().into_owned();
             repair::render(&an, &a, &o)?;
             Ok(JobResult::Done(o))
         });
@@ -242,10 +394,27 @@ impl App {
     fn compare_clip(&mut self) {
         let Some(an) = self.analysis.clone() else { return };
         let a = self.s.repair();
-        let frame = self.frame;
+        // Pick a random frame within the video duration.
+        let frame = {
+            let now = std::time::SystemTime::now();
+            let dur = now.duration_since(std::time::UNIX_EPOCH).unwrap();
+            let seed = dur.as_secs() as usize ^ dur.subsec_nanos() as usize;
+            seed % an.info.n
+        };
+        let out_dir = self.s.chosen_output_dir();
+        if let Some(d) = &out_dir {
+            if let Err(e) = std::fs::create_dir_all(d) {
+                crate::log(&format!("Cannot use the output folder {}: {e}", d.display()));
+                *self.status.lock().unwrap() = (format!("Cannot use the output folder: {e}"), 0.0);
+                return;
+            }
+        }
         let _ = an.save_edits();
         crate::log(&format!("- Side-by-side clip at {}", timestamp(frame, an.info.fps)));
-        self.start_job(move || Ok(JobResult::Done(repair::compare_clip(&an, &a, frame, 10.0)?)));
+        self.start_job(move || {
+            let od = out_dir.as_deref();
+            Ok(JobResult::Done(repair::compare_clip(&an, &a, frame, 10.0, od)?))
+        });
     }
 
     fn request_preview(&mut self, frame: usize) {
@@ -288,7 +457,11 @@ impl App {
                     }
                     JobResult::Done(p) => {
                         *self.status.lock().unwrap() = (format!("Done: {p}"), 1.0);
-                        self.last_output = Some(p);
+                        self.last_output = Some(p.clone());
+                        // If the job produced a side‑by‑side clip, open it immediately.
+                        if p.contains("_compare_") {
+                            let _ = std::process::Command::new("explorer").arg(&p).spawn();
+                        }
                     }
                     JobResult::Error(e) => {
                         crate::log(&format!("ERROR: {e}"));
@@ -303,16 +476,18 @@ impl App {
                 self.preview_job = None;
                 match r {
                     Ok(p) => {
-                        let v = &self.analysis.as_ref().unwrap().info;
-                        let (w, h) = (v.w, v.h);
+                        let an = self.analysis.as_ref().unwrap();
+                        let (w, h) = (an.info.w, an.info.h);
+        let c = an.crop(self.s.auto_crop, self.s.max_crop_top_share, self.s.max_crop_bottom_share);
                         let (sb, sa) = match (self.s.show_seam, p.seam) {
-                            (true, Some((b, a))) => (Some(b), Some(a)),
+                            (true, Some((b, a))) => (Some(b), (a >= c.top && a < c.top + p.h).then_some(a - c.top)),
                             _ => (None, None),
                         };
+                        let crop = (!c.is_off()).then_some((c.top, c.bottom));
                         self.preview = Some(PreviewTextures {
                             frame,
-                            before: ctx.load_texture("before", display_image(&p.original, w, h, 960, sb), egui::TextureOptions::LINEAR),
-                            after: ctx.load_texture("after", display_image(&p.repaired, w, h, 960, sa), egui::TextureOptions::LINEAR),
+                            before: ctx.load_texture("before", display_image(&p.original, w, h, 960, sb, crop), egui::TextureOptions::LINEAR),
+                            after: ctx.load_texture("after", display_image(&p.repaired, p.w, p.h, 960, sa, None), egui::TextureOptions::LINEAR),
                         });
                     }
                     Err(e) => crate::log(&format!("Preview failed: {e}")),
@@ -356,7 +531,7 @@ impl App {
         });
         ui.separator();
         ui.heading("Picture");
-        let before = (self.s.dust, self.s.dust_strength, self.s.colour);
+        let before = (self.s.dust, self.s.dust_strength, self.s.colour, self.s.auto_crop);
         ui.add_enabled_ui(!busy, |ui| {
             ui.checkbox(&mut self.s.dust, "Remove dust and dirt")
                 .on_hover_text("Removes spots that are in one film frame only (dust, hairs, dirt). Moving objects are left alone.");
@@ -377,8 +552,31 @@ impl App {
                 .response
                 .on_hover_text("Natural: removes the colour cast of faded film and restores contrast. Vivid: stronger contrast and colours.");
             });
+             ui.checkbox(&mut self.s.auto_crop, "Auto crop top and bottom")
+                 .on_hover_text("Cuts the top and the bottom so the gate line, and a leftover slip near the edge, stay out of the picture. A horizon does not set the cut. At most 15 % of the height on one side. The yellow lines in Before show the cut.");
+             if self.s.auto_crop {
+                 ui.horizontal(|ui| {
+                     ui.label("Top crop %");
+                     ui.add(egui::Slider::new(&mut self.s.max_crop_top_share, 0.0..=0.2).custom_formatter(|n, _| format!("{:.0}%", n * 100.0)));
+                 });
+                 ui.horizontal(|ui| {
+                     ui.label("Bottom crop %");
+                     ui.add(egui::Slider::new(&mut self.s.max_crop_bottom_share, 0.0..=0.2).custom_formatter(|n, _| format!("{:.0}%", n * 100.0)));
+                 });
+             }
+            if let Some(an) = &self.analysis {
+        let c = an.crop(self.s.auto_crop, self.s.max_crop_top_share, self.s.max_crop_bottom_share);
+                let note = if !self.s.auto_crop {
+                    "off".to_string()
+                } else if c.is_off() {
+                    "nothing to cut".to_string()
+                } else {
+                    format!("top {} px, bottom {} px, output {}x{}", c.top, c.bottom, an.info.w, an.out_h(c))
+                };
+                ui.label(RichText::new(note).small().color(Color32::GRAY));
+            }
         });
-        if before != (self.s.dust, self.s.dust_strength, self.s.colour) {
+        if before != (self.s.dust, self.s.dust_strength, self.s.colour, self.s.auto_crop) {
             self.request_preview(self.frame);
         }
         ui.separator();
@@ -388,15 +586,55 @@ impl App {
                 ui.label("Quality (CRF)");
                 ui.add(egui::DragValue::new(&mut self.s.crf).range(0..=40));
             });
-            ui.horizontal(|ui| {
-                ui.label("Speed");
-                egui::ComboBox::from_id_salt("preset").selected_text(self.s.preset.clone()).show_ui(ui, |ui| {
-                    for p in ["ultrafast", "veryfast", "fast", "medium", "slow", "slower"] {
-                        ui.selectable_value(&mut self.s.preset, p.to_string(), p);
-                    }
-                });
+        ui.horizontal(|ui| {
+            ui.label("Speed");
+            egui::ComboBox::from_id_salt("preset").selected_text(self.s.preset.clone()).show_ui(ui, |ui| {
+                for p in ["ultrafast", "veryfast", "fast", "medium", "slow", "slower"] {
+                    ui.selectable_value(&mut self.s.preset, p.to_string(), p);
+                }
             });
-            ui.checkbox(&mut self.s.gpu, "Use the GPU for the classifier (DirectML)");
+        });
+        ui.checkbox(&mut self.s.gpu, "Use the GPU for the classifier (DirectML)");
+        ui.checkbox(&mut self.s.preserve_aspect_ratio, "Preserve aspect ratio")
+            .on_hover_text("After cropping the top and the bottom, scales the output back to the original aspect ratio so the picture is not distorted.");
+
+            ui.horizontal(|ui| {
+                ui.label("Output folder");
+                let w = (ui.available_width() - 90.0).max(60.0);
+                ui.add(egui::TextEdit::singleline(&mut self.s.output_dir).desired_width(w).hint_text("Same folder as the video"));
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Browse...").clicked() {
+                    let mut d = rfd::FileDialog::new().set_title("Choose the output folder");
+                    let start = if !self.s.output_dir.trim().is_empty() {
+                        Some(PathBuf::from(self.s.output_dir.trim()))
+                    } else {
+                        Path::new(&self.s.video).parent().filter(|p| p.is_dir()).map(|p| p.to_path_buf())
+                    };
+                    if let Some(p) = start {
+                        d = d.set_directory(p);
+                    }
+                    if let Some(p) = d.pick_folder() {
+                        self.s.output_dir = p.to_string_lossy().into_owned();
+                        self.s.save();
+                    }
+                }
+                if !self.s.output_dir.trim().is_empty() && ui.button("Same as video").clicked() {
+                    self.s.output_dir.clear();
+                    self.s.save();
+                }
+                let note = if self.s.output_dir.trim().is_empty() {
+                    "next to the video".to_string()
+                } else {
+                    self.s.output_dir.clone()
+                };
+                ui.label(RichText::new(note).small().color(Color32::GRAY));
+            });
+
+            // FFmpeg: check and download the latest build when missing
+            if ui.button("Check / download ffmpeg").clicked() {
+                self.start_ffmpeg_download();
+            }
         });
         ui.separator();
         if ui.button("Restore defaults").clicked() {
@@ -858,3 +1096,37 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| self.runs_panel(ui));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_folder_is_empty_by_default() {
+        let s = Settings::default();
+        assert!(s.output_dir.is_empty());
+        assert!(s.chosen_output_dir().is_none());
+    }
+
+    #[test]
+    fn output_base_defaults_to_the_video_folder() {
+        let s = Settings::default();
+        assert_eq!(s.output_base("C:\\films\\a.mp4"), PathBuf::from("C:\\films"));
+    }
+
+    #[test]
+    fn chosen_output_folder_is_used() {
+        let mut s = Settings::default();
+        s.output_dir = "D:\\out".into();
+        assert_eq!(s.output_base("C:\\films\\a.mp4"), PathBuf::from("D:\\out"));
+        assert_eq!(s.chosen_output_dir(), Some(PathBuf::from("D:\\out")));
+    }
+
+    #[test]
+    fn old_settings_files_get_an_empty_output_folder() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(s.output_dir.is_empty());
+        assert!(s.auto_crop);
+    }
+}
+

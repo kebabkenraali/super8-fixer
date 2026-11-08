@@ -36,6 +36,13 @@ pub fn app_dir() -> PathBuf {
     .clone()
 }
 
+/// The ffmpeg download script: in the release folder next to the exe, or in `scripts/` in a
+/// source tree. None when neither exists.
+pub fn ffmpeg_script() -> Option<PathBuf> {
+    let d = app_dir();
+    [d.join("get-ffmpeg.ps1"), d.join("scripts").join("get-ffmpeg.ps1")].into_iter().find(|p| p.is_file())
+}
+
 /// Finds a program: <app>\ffmpeg\bin, <app>\ffmpeg, <app>, then PATH.
 pub fn program(name: &str) -> Result<PathBuf> {
     let d = app_dir();
@@ -65,6 +72,43 @@ fn command(name: &str) -> Result<Command> {
     let mut c = Command::new(program(name)?);
     c.creation_flags(CREATE_NO_WINDOW);
     Ok(c)
+}
+
+/// Parses the YYYYMMDD build date from the first line of `ffmpeg -version`
+/// (BtbN builds print it at the end, e.g. `...-20261107`).
+pub fn parse_ffmpeg_build_date(line: &str) -> Option<u32> {
+    let b = line.as_bytes();
+    for i in 0..b.len().saturating_sub(7) {
+        if b[i] == b'2' && b[i..i + 8].iter().all(u8::is_ascii_digit) {
+            if let Ok(d) = line[i..i + 8].parse::<u32>() {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
+/// The build date of the installed ffmpeg, as YYYYMMDD.
+pub fn ffmpeg_build_date() -> Option<u32> {
+    let exe = program("ffmpeg").ok()?;
+    let out = Command::new(exe).arg("-version").output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_ffmpeg_build_date(text.lines().next()?)
+}
+
+/// The release date of the latest BtbN win64 GPL build, as YYYYMMDD.
+pub fn latest_ffmpeg_build_date() -> Option<u32> {
+    let script = "$r = Invoke-RestMethod 'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest' -Headers @{ 'User-Agent' = 'Super8Fixer' }; $r.published_at";
+    let mut c = Command::new("powershell");
+    c.creation_flags(CREATE_NO_WINDOW);
+    let out = c.args(["-NoProfile", "-Command", script]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let date = text.trim().get(0..10)?;
+    let digits: String = date.chars().filter(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
 }
 
 #[derive(Clone, Debug)]
@@ -230,3 +274,20 @@ pub fn parse_range(v: &str, fps: f64) -> Result<(usize, usize)> {
     let (a, b) = v.split_once('-').ok_or_else(|| anyhow!("range must be START-END, e.g. 03:37-03:44: {v}"))?;
     Ok(((secs(a)? * fps) as usize, (secs(b)? * fps) as usize + 1))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_btbn_build_date() {
+        let line = "ffmpeg version N-128560-g967f0ffb10-20261107 Copyright (c) 2000-2026 the FFmpeg developers";
+        assert_eq!(parse_ffmpeg_build_date(line), Some(20261107));
+    }
+
+    #[test]
+    fn parses_a_version_without_a_date() {
+        assert_eq!(parse_ffmpeg_build_date("ffmpeg version 6.1.1"), None);
+    }
+}
+

@@ -1,8 +1,8 @@
 # Third-party notices
 
-Super8 Fixer itself is licensed under the PolyForm Noncommercial License 1.0.0 ([LICENSE.md](LICENSE.md)).
-It contains or uses the following third-party components, which keep their own licenses. Their
-noncommercial restriction does not apply to them.
+Super8 Fixer application/source code is licensed under the MIT License ([LICENSE.md](LICENSE.md)), copyright (c) 2026 kebabkenraali (Super8 Fixer).
+Publishable ML models/model documentation are licensed under CC BY 4.0 with attribution ([MODEL-LICENSE.md](MODEL-LICENSE.md), [MODEL_CARD.md](MODEL_CARD.md)).
+This project contains or uses the following third-party components, which keep their own licenses.
 
 ## Linked into Super8Fixer.exe
 
@@ -18,12 +18,13 @@ noncommercial restriction does not apply to them.
 |---|---|---|
 | DirectML.dll 1.15.4 (Microsoft DirectML) | Microsoft DirectML license: may be distributed in applications that run on Windows | [licenses/DirectML-LICENSE.txt](licenses/DirectML-LICENSE.txt), [licenses/DirectML-ThirdPartyNotices.txt](licenses/DirectML-ThirdPartyNotices.txt) |
 | msvcp140.dll, msvcp140_1.dll, vcruntime140.dll, vcruntime140_1.dll | Microsoft Visual C++ Redistributable (distributable code under the Visual Studio license terms) | Can be removed when the Visual C++ Redistributable is installed. |
-| models/slip_classifier.onnx | CC BY-NC 4.0 ([licenses/CC-BY-NC-4.0.txt](licenses/CC-BY-NC-4.0.txt)) | This project's own model, see [MODEL_CARD.md](MODEL_CARD.md). Trained on emulated data made from Prelinger Archives films (public domain and CC BY 3.0). |
+| models/slip_classifier.onnx, models/slip_classifier_public.onnx (when published) | CC BY 4.0 ([MODEL-LICENSE.md](MODEL-LICENSE.md)); attribution required to kebabkenraali | Project models by kebabkenraali; see [MODEL_CARD.md](MODEL_CARD.md) for training data/provenance and source-license obligations. `*_personal.onnx` is local/not for distribution. |
 
 ## Not shipped: ffmpeg
 
 Super8 Fixer runs `ffmpeg.exe` and `ffprobe.exe` as separate programs to read and write video. They
-are **not** part of the release. `get-ffmpeg.cmd` downloads a build from
+are **not** part of the release. `get-ffmpeg.ps1` (run by the GUI on first start, by the *Check /
+download ffmpeg* button, or by `get-ffmpeg.cmd`) downloads a build from
 <https://github.com/BtbN/FFmpeg-Builds> to `ffmpeg\bin\` on the user's own computer. FFmpeg is licensed
 under the LGPL/GPL (the builds with libx264 under the GPL); see <https://ffmpeg.org/legal.html>.
 
