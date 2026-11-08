@@ -1,27 +1,27 @@
 # Super8 Fixer
 
-Paikallinen Windows-sovellus (GUI + komentorivi) digitoidun **Super 8 / 8 mm / kaitafilmin** korjaukseen omalla koneella.
+A local Windows application (GUI + command line) for repairing digitized **Super 8 / 8 mm / small-gauge film** on your own computer.
 
-**Mitä se tekee:**
-- **Tunnistaa ja korjaa kehyslinjan liu’ut (frame-line slips):** kun filmi liukuu skannerin portissa, kehyslinja siirtyy kuvaan. Sovellus paikantaa liu’ut, kohdistaa kehykset ja rakentaa puuttuvan kaistan naapurikehyksistä.
-- **Siivoaa kuvaa:** pölyn/likan poisto ja haalistuneiden värien palautus.
-- **Antaa sinun tarkistaa ennen renderöintiä:** ajolista + ennen/jälkeen-esikatselu, manuaaliset korjaukset, vertailuklippi.
+**What it does:**
+- **Detects and repairs frame-line slips:** when film slips in the scanner gate, the dark frame line moves into the picture. Super8 Fixer finds slips, realigns frames, and reconstructs the missing strip from neighboring frames.
+- **Cleans up the image:** dust/dirt removal and faded color restoration.
+- **Lets you review before rendering:** run table + before/after preview, manual corrections, and side-by-side comparison clips.
 
-**Tekijä:** [kebabkenraali](https://github.com/kebabkenraali) (Super8 Fixer). Yhteistyössä toteutuksessa käytetty Claude (Anthropic AI).
+**Author:** [kebabkenraali](https://github.com/kebabkenraali) (Super8 Fixer). Implementation assistance in collaboration with Claude (Anthropic AI).
 
 **[Download Super8 Fixer 1.5.0 for Windows](https://github.com/kebabkenraali/super8-fixer/releases/latest)** (64-bit zip, about 23 MB) · [all releases](https://github.com/kebabkenraali/super8-fixer/releases)
 
 ![Super8 Fixer workflow](assets/readme_workflow.png)
 
-## Esimerkki: liuku ennen ja korjauksen tavoite
+## Example: frame-line slip and repair target
 
-![Before: frame-line slip. After/reference: intact frame](assets/readme_before_after.png)
+![Before: frame-line slip. Reference: intact frame](assets/readme_before_after.png)
 
-*Vasen: emuloitu esimerkki, jossa kehyslinja/sauma on liukunut kuva-alaan. Oikea: vertailukehys (korjauksen tavoite). Esimerkkikuva generoitu synteettisesti emulaatiotyökalulla.*
+*Left: an emulated example where the frame line/seam has slipped into the picture area. Right: a reference frame (the repair target). Example generated synthetically with the training emulator.*
 
 ![Earlier before/after example](assets/before_after.png)
 
-*Aiempi ennen/jälkeen-esimerkki (emuloidut liu’ut Prelinger Archives -lähteistä tehdyssä aineistossa).*
+*Earlier before/after example (emulated slips created from Prelinger Archives source material).*
 
 ## What's new in 1.5.0
 
@@ -197,24 +197,6 @@ Nothing else is downloaded.
 
 - **kebabkenraali** — author and creator of the Super8 Fixer application and model work in this project; idea, project lead, testing on real film transfers, review of results, and release decisions.
 - **Claude** (Anthropic AI) — code, slip classifier, training tools, and documentation, in collaboration with kebabkenraali.
- 
-## Documentation for LLMs
-
-The codebase contains a number of changes that were produced with the help of Claude Code (Anthropic). The
-following table gives a concise overview of the tasks the LLM was asked to perform, the goals that were
-specified and the constraints that had to be respected.
-
-| # | Prompt | Goal | Constraints |
-|---|--------|------|-------------|
-| 1 | *Add output folder option* | Expose a `--output-dir` CLI flag and a text field in the GUI. | Use existing `RepairSettings::output_dir` field. |
-| 2 | *Add preserve‑aspect‑ratio flag* | Scale back the cropped output to the original ratio. | Use ffmpeg `scale` and `pad` filters; keep default on. |
-| 3 | *Fix SBS bug* | Correct the side‑by‑side clip to write to the chosen output folder and to handle random start frame. | The clip should be 10 s around a **random** frame. |
-| 4 | *Rotate clip automatically* | After SBS creation, rotate the clip 90° clockwise for easier viewing. | Run a second ffmpeg pass with `transpose=1`. |
-| 5 | *Open clip automatically* | After clip creation, launch the default Windows player. | Use `explorer` to open the file. |
-| 6 | *Update README* | Document the new features and the LLM‑driven changes. | Add a section explaining the purpose and the user guidance. |
-
-All modifications were verified by compiling with `cargo build --release`, running the test suite
-(`cargo test`) and generating a release zip with `scripts\package.ps1`.
 
 See [AUTHORS.md](AUTHORS.md).
 
