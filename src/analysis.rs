@@ -104,8 +104,25 @@ fn luma_hist(img: &[u8]) -> Hist {
     h
 }
 
-/// Features (N x AH) and brightness histograms for the whole video. Cached in <video>.s8analysis.bin.
-pub fn analyze(v: &VideoInfo) -> Result<(Vec<Vec<f32>>, Vec<Hist>)> {
+/// Mean gray difference between two analysis pictures (film cadence: a repeated frame differs
+/// from the one before it only by compression noise).
+fn frame_diff(a: &[u8], b: &[u8]) -> f32 {
+    a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y) as u32).sum::<u32>() as f32 / a.len().max(1) as f32
+}
+
+/// What the analysis pass measures from every frame.
+pub struct Measured {
+    /// per-row frame-line features (N x AH)
+    pub rows: Vec<Vec<f32>>,
+    /// brightness histograms
+    pub hist: Vec<Hist>,
+    /// mean gray difference to the previous frame (0 for the first frame)
+    pub diff: Vec<f32>,
+}
+
+/// Features, brightness histograms and frame differences for the whole video. Cached in
+/// <video>.s8analysis.bin.
+pub fn analyze(v: &VideoInfo) -> Result<Measured> {
     let cache = Path::new(&v.path).with_extension("s8analysis.bin");
     if let Some(s) = read_cache(&cache, &v.path) {
         crate::log(&format!("Using the earlier analysis: {}", cache.display()));
@@ -120,6 +137,8 @@ pub fn analyze(v: &VideoInfo) -> Result<(Vec<Vec<f32>>, Vec<Hist>)> {
         .collect();
     let mut s: Vec<Vec<f32>> = Vec::with_capacity(v.n + 16);
     let mut hist: Vec<Hist> = Vec::with_capacity(v.n + 16);
+    let mut diff: Vec<f32> = Vec::with_capacity(v.n + 16);
+    let mut prev: Option<Vec<u8>> = None;
     loop {
         crate::check_stop()?;
         let mut batch = Vec::with_capacity(256);
@@ -135,31 +154,37 @@ pub fn analyze(v: &VideoInfo) -> Result<(Vec<Vec<f32>>, Vec<Hist>)> {
         let last = batch.len() < 256;
         s.extend(batch.par_iter().map(|b| frame_features(b)).collect::<Vec<_>>());
         hist.extend(batch.iter().map(|b| luma_hist(b)));
+        for (j, b) in batch.iter().enumerate() {
+            let before = if j == 0 { prev.as_ref() } else { Some(&batch[j - 1]) };
+            diff.push(before.map_or(0.0, |p| frame_diff(p, b)));
+        }
+        prev = batch.pop();
         crate::progress(&format!("Analysis: {} / {} frames", s.len(), v.n), s.len(), v.n.max(s.len()));
         if last {
             break;
         }
     }
-    let _ = write_cache(&cache, &s, &hist);
-    Ok((s, hist))
+    let m = Measured { rows: s, hist, diff };
+    let _ = write_cache(&cache, &m);
+    Ok(m)
 }
 
-fn read_cache(p: &Path, video: &str) -> Option<(Vec<Vec<f32>>, Vec<Hist>)> {
+fn read_cache(p: &Path, video: &str) -> Option<Measured> {
     let cm = std::fs::metadata(p).ok()?.modified().ok()?;
     if cm <= std::fs::metadata(video).ok()?.modified().ok()? {
         return None;
     }
     let b = std::fs::read(p).ok()?;
-    if b.len() < 8 || &b[..4] != b"S8A2" {
+    if b.len() < 8 || &b[..4] != b"S8A3" {
         return None;
     }
     let n = u32::from_le_bytes(b[4..8].try_into().ok()?) as usize;
-    if b.len() != 8 + n * (AH + HB) * 4 {
+    if b.len() != 8 + n * (AH + HB + 1) * 4 {
         return None;
     }
     let f = |x: &[u8]| f32::from_le_bytes(x.try_into().unwrap());
     let rows = b[8..8 + n * AH * 4].chunks_exact(AH * 4).map(|r| r.chunks_exact(4).map(f).collect()).collect();
-    let hist = b[8 + n * AH * 4..]
+    let hist = b[8 + n * AH * 4..8 + n * (AH + HB) * 4]
         .chunks_exact(HB * 4)
         .map(|r| {
             let mut h = [0f32; HB];
@@ -169,14 +194,15 @@ fn read_cache(p: &Path, video: &str) -> Option<(Vec<Vec<f32>>, Vec<Hist>)> {
             h
         })
         .collect();
-    Some((rows, hist))
+    let diff = b[8 + n * (AH + HB) * 4..].chunks_exact(4).map(f).collect();
+    Some(Measured { rows, hist, diff })
 }
 
-fn write_cache(p: &Path, s: &[Vec<f32>], hist: &[Hist]) -> Result<()> {
-    let mut b = Vec::with_capacity(8 + s.len() * (AH + HB) * 4);
-    b.extend_from_slice(b"S8A2");
-    b.extend_from_slice(&(s.len() as u32).to_le_bytes());
-    for v in s.iter().flatten().chain(hist.iter().flatten()) {
+fn write_cache(p: &Path, m: &Measured) -> Result<()> {
+    let mut b = Vec::with_capacity(8 + m.rows.len() * (AH + HB + 1) * 4);
+    b.extend_from_slice(b"S8A3");
+    b.extend_from_slice(&(m.rows.len() as u32).to_le_bytes());
+    for v in m.rows.iter().flatten().chain(m.hist.iter().flatten()).chain(m.diff.iter()) {
         b.extend_from_slice(&v.to_le_bytes());
     }
     std::fs::write(p, b)?;

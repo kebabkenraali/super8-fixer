@@ -7,12 +7,14 @@
 
 mod analysis;
 mod assemble;
+mod cadence;
 mod enhance;
 mod font;
 mod gui;
 mod model;
 mod refine;
 mod repair;
+mod stabilize;
 mod video;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,10 +38,18 @@ pub fn set_receiver(f: Receiver) {
     *receiver().lock().unwrap() = Some(f);
 }
 
+/// The console shows a progress line that has not been ended yet.
+static OPEN_LINE: AtomicBool = AtomicBool::new(false);
+
 pub fn log(t: &str) {
     match &*receiver().lock().unwrap() {
         Some(f) => f(Message::Log(t.to_string())),
-        None => println!("{t}"),
+        None => {
+            if OPEN_LINE.swap(false, Ordering::Relaxed) {
+                println!();
+            }
+            println!("{t}")
+        }
     }
 }
 
@@ -53,6 +63,7 @@ pub fn progress(t: &str, i: usize, n: usize) {
             if i >= n {
                 println!();
             }
+            OPEN_LINE.store(i < n, Ordering::Relaxed);
         }
     }
 }
@@ -134,15 +145,44 @@ Picture:
   --dust-strength 1.0    dust sensitivity, 0.5 (clear spots only) .. 2.0 (also faint ones)
   --colour natural       colour restoration: off, natural or vivid
   --no-crop              do not crop the top and bottom (auto crop is on by default)
+  --max-crop-top-share 0.1     largest share of the height the auto crop cuts from the top (0 .. 0.2, 0 = never)
+  --max-crop-bottom-share 0.1  the same for the bottom
+  --no-preserve-aspect-ratio   keep the cropped size; by default the sides are cut in proportion
+                         and the picture is scaled back to the original size
+Film frames:
+  --no-cadence           process every video frame on its own; by default frames that only repeat
+                         the previous one (18 fps film in a 25 fps video) are found, the work is
+                         done on the real film frames and the repeats are put back at the end
+  --film-rate            write the video at the film's own rate, without the repeated frames
+                         (same length, the sound stays in step)
+  --stabilize            steady the picture: gate weave and camera shake
+  --stabilize-smoothing 6      film frames the path of the picture is smoothed over (1 .. 12)
+  --stabilize-border 0.02      the most the picture is moved, as a share of its size (0.005 .. 0.05);
+                         this much is cut from every side of the repaired video
 Compare:
   --at 05:10             centre of the clip (default: the middle of the first repaired run)
   --seconds 10           length of the clip
+  --rotate               turn the clip 90 degrees clockwise
 Common:
   -o FILE                output file (repair)
   --output-dir DIR       write the report, the before/after image and the repaired video into DIR
-  --preserve-aspect-ratio  scale the output back to the original aspect ratio after cropping
   --crf 16  --preset medium   x264 quality
   --cpu                  do not use the GPU";
+
+/// A crop limit as a share of the height: 0 .. 0.2, the range of the sliders in the window.
+fn share(v: f64, name: &str) -> Result<f64> {
+    if !(0.0..=0.2).contains(&v) {
+        bail!("{name} must be between 0 and 0.2 (a share of the height, 0.1 = 10 %)");
+    }
+    Ok(v)
+}
+
+fn within(v: f32, lo: f32, hi: f32, name: &str) -> Result<f32> {
+    if !(lo..=hi).contains(&v) {
+        bail!("{name} must be between {lo} and {hi}");
+    }
+    Ok(v)
+}
 
 fn command_line(args: Vec<String>) -> Result<()> {
     let mut a = Args(args);
@@ -170,11 +210,18 @@ fn command_line(args: Vec<String>) -> Result<()> {
         refine: a.flag("--refine"),
         enhance: enhance::EnhanceSettings { dust: !a.flag("--no-dust"), dust_strength: a.number("--dust-strength", 1.0f32)?, colour },
         auto_crop: !a.flag("--no-crop"),
-        max_crop_share: 0.10,
         output_dir: output_dir.clone(),
-        max_crop_top_share: a.number("--max-crop-top-share", 0.10f64)?,
-        max_crop_bottom_share: a.number("--max-crop-bottom-share", 0.10f64)?,
+        max_crop_top_share: share(a.number("--max-crop-top-share", 0.10f64)?, "--max-crop-top-share")?,
+        max_crop_bottom_share: share(a.number("--max-crop-bottom-share", 0.10f64)?, "--max-crop-bottom-share")?,
         preserve_aspect_ratio: !a.flag("--no-preserve-aspect-ratio"),
+        rotate_compare: a.flag("--rotate"),
+        cadence: !a.flag("--no-cadence"),
+        film_rate: a.flag("--film-rate"),
+        stabilize: stabilize::StabilizeSettings {
+            on: a.flag("--stabilize"),
+            smoothing: within(a.number("--stabilize-smoothing", 6.0f32)?, 1.0, 12.0, "--stabilize-smoothing")?,
+            border: within(a.number("--stabilize-border", 0.02f32)?, 0.005, 0.05, "--stabilize-border")?,
+        },
         crf: a.number("--crf", 16u32)?,
         preset: a.value("--preset").unwrap_or_else(|| "medium".into()),
         gpu: !a.flag("--cpu"),

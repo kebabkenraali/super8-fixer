@@ -9,7 +9,7 @@ A local Windows application (GUI + command line) for repairing digitized **Super
 
 **Author:** [kebabkenraali](https://github.com/kebabkenraali) (Super8 Fixer). Implementation assistance in collaboration with Claude (Anthropic AI).
 
-**[Download Super8 Fixer 1.5.0 for Windows](https://github.com/kebabkenraali/super8-fixer/releases/latest)** (64-bit zip, about 23 MB) · [all releases](https://github.com/kebabkenraali/super8-fixer/releases)
+**[Download Super8 Fixer for Windows](https://github.com/kebabkenraali/super8-fixer/releases/latest)** (64-bit zip, about 23 MB) · [all releases](https://github.com/kebabkenraali/super8-fixer/releases)
 
 ![Super8 Fixer workflow](assets/readme_workflow.png)
 
@@ -23,16 +23,48 @@ A local Windows application (GUI + command line) for repairing digitized **Super
 
 *Earlier before/after example (emulated slips created from Prelinger Archives source material).*
 
-## What's new in 1.5.0
+## What's new in 1.6.0
+
+- **Works on the real film frames**: film shot at 16-24 frames per second is usually digitized into
+  a 25 or 30 fps video by repeating some of the frames (18 fps film in a 25 fps video: 7 of every 25
+  frames are repeats). The analysis now finds the repeats and follows their pattern through the
+  whole video, also across cuts and joins. The repair, the dust removal and the stabilization are
+  done once per film frame, with real film frames as neighbours, and the repeats are put back when
+  the video is written. A film with repeats renders about a third faster. A video without repeats
+  is processed as before. *Work on the real film frames* / `--no-cadence` turns this off.
+- **The film's own frame rate**: *Write at the film's own frame rate* (`--film-rate`) leaves the
+  repeats out, so the repaired video runs at for example 18 fps and every frame is a real film
+  frame. The length stays exactly the same and the sound stays in step.
+- **Stabilization** (off by default): *Stabilize the picture* (`--stabilize`) steadies gate weave,
+  the film never sitting in exactly the same place twice, and camera shake; pans stay. The movement
+  of the whole picture is measured between film frames by phase correlation and every frame is
+  moved onto a smooth path with sub-pixel accuracy. Where the movement cannot be measured reliably
+  (cuts, blur, dark or flat pictures) the frames are left exactly as they are. The picture is moved
+  by at most the *Border* (2 % by default), which is cut from every side of the repaired video.
+  The stabilization shows in the side-by-side clip, not in the Before/After pictures.
+- The analysis cache has a new format: the first analysis of a video with 1.6.0 runs in full.
+
+## What was new in 1.5.1
+
+- **Preserve aspect ratio works**: in 1.5.0 the step failed and the output stayed at the cropped
+  size. Now the sides are cut in the same proportion as the top and bottom and the picture is scaled
+  back to the original size, in the same encoding pass as the repair (no second encode, audio
+  untouched). Nothing is stretched and no black bars are added.
+- **Crop limits per side**: the *Top, at most* and *Bottom, at most* sliders (0-20 % of the height,
+  `--max-crop-top-share` / `--max-crop-bottom-share` on the command line) set the most the auto crop
+  cuts from each side. 0 never cuts that side (1.5.0 could still cut 8 rows).
+- **Side-by-side clip**: the clip is made around the frame shown in the preview again, and it is
+  no longer rotated unless you tick *Rotate the side-by-side clip 90°* (`--rotate`).
+
+## What was new in 1.5.0
 
 - **Auto crop top and bottom**: after the repair, the output is cut at the top and the bottom so a
   frame line the repair left near the edge (a skipped run, a frame the classifier left as it is, or
   the normal frame line of the gate) stays out of the picture. At most 10 % of the height is cut
-  from one side. A tracked edge in the picture (a horizon) does not set the cut. On by default;
-  turn it off with the checkbox or `--no-crop`. The yellow lines in Before show the cut.
-- **Preserve aspect ratio**: after cropping, the output is scaled back to the original aspect ratio
-  so the picture is not distorted. On by default; turn it off with the checkbox or
-  `--no-preserve-aspect-ratio`.
+  from one side by default. A tracked edge in the picture (a horizon) does not set the cut. On by
+  default; turn it off with the checkbox or `--no-crop`. The yellow lines in Before show the cut.
+- **Preserve aspect ratio**: after cropping, the output is brought back to the original size and
+  aspect ratio. On by default; turn it off with the checkbox or `--no-preserve-aspect-ratio`.
 - **Output folder**: the repaired video, the side-by-side clips and the repair report can be written
   into a folder you choose in the settings panel. The default is the folder of the video.
 - **FFmpeg check**: on the first start the program checks for ffmpeg and downloads the latest build
@@ -47,8 +79,6 @@ A local Windows application (GUI + command line) for repairing digitized **Super
   shifts are saved with the edits.
 - The side-by-side clip (original | result, 10 s around the current frame) is in the main toolbar as
   "3. Side-by-side clip".
- - **New**: the clip now starts at a *random* frame and is automatically **rotated 90° clockwise** for
-   easier viewing. The file is written to the same folder that you specify in the settings panel.
 - Neighbouring frames up to three frames away are used for the missing part of a repair.
 
 ## What was new in 1.2.0
@@ -83,8 +113,12 @@ At a splice (a joint in the film) a short run is replaced with the nearest clean
   left as they are.
 - **Dust and dirt removal**: spots that are in one film frame only (dust, hairs, dirt, small
   scratches) are replaced from the aligned previous and next film frames. Only small spots are
-  touched, so moving objects stay. The duplicate frames of 18 fps film transferred to 25 fps video are
-  recognised, so a spot repeated in two video frames is still found.
+  touched, so moving objects stay.
+- **Film cadence**: the frames that only repeat the previous film frame (18 fps film in a 25 fps
+  video) are found, everything is done on the real film frames, and the video is written either at
+  the rate of the source, with the repeats put back, or at the film's own rate without them.
+- **Stabilization** (optional): steadies gate weave and camera shake without touching pans; frames
+  whose movement cannot be measured reliably are left as they are.
 - **Colour restoration**: every colour channel is stretched between its darkest and brightest values,
   which removes the cast of faded film and restores contrast; the levels are smoothed over each scene so
   that the picture does not flicker. *Natural* stays close to the original, *Vivid* adds contrast and
@@ -152,8 +186,19 @@ Super8Fixer.exe repair film.mp4 --analyze-only
 Super8Fixer.exe repair film.mp4 --skip 03:37-03:44 --force 10:56-10:58
 Super8Fixer.exe repair film.mp4 --colour vivid --dust-strength 1.5
 Super8Fixer.exe repair film.mp4 --output-dir D:\repaired
+Super8Fixer.exe repair film.mp4 --max-crop-top-share 0 --max-crop-bottom-share 0.02
+Super8Fixer.exe repair film.mp4 --stabilize --film-rate
 Super8Fixer.exe compare film.mp4 --at 10:56
 ```
+
+`--max-crop-top-share` and `--max-crop-bottom-share` (0 to 0.2, default 0.1) limit the auto crop on
+each side; `--no-crop` turns it off. `--no-preserve-aspect-ratio` keeps the cropped size instead of
+restoring the original size.
+
+`--stabilize` steadies the picture; `--stabilize-smoothing` (1 to 12 film frames, default 6) sets
+how slow a movement is still steadied and `--stabilize-border` (0.005 to 0.05, default 0.02) the
+most the picture is moved, which is also what is cut from every side. `--film-rate` writes the
+video at the film's own frame rate; `--no-cadence` processes every video frame on its own.
 
 `--output-dir DIR` writes the repaired video, the report and the before/after image into `DIR`
 (the GUI has the same setting in the settings panel). The edit file and the analysis cache always

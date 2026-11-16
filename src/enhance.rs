@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use anyhow::Result;
 
-use crate::video::{Reader, VideoInfo};
+use crate::video::{Reader, VideoInfo, seek_time};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Colour {
@@ -110,7 +110,7 @@ fn measure_levels(rgb: &[u8]) -> (Levels, [f64; 48]) {
 /// Colour levels for frames start..start+count (to the end when None), smoothed within scenes.
 pub fn colour_levels(v: &VideoInfo, start: usize, count: Option<usize>) -> Result<Vec<Levels>> {
     let filter = format!("scale={SW}:{SH}:flags=area");
-    let mut r = Reader::new(&v.path, Some(&filter), "rgb24", SW * SH * 3, (start > 0).then(|| start as f64 / v.fps), count)?;
+    let mut r = Reader::new(&v.path, Some(&filter), "rgb24", SW * SH * 3, seek_time(start, v.fps), count)?;
     let mut raw = Vec::with_capacity(v.n + 16);
     let mut cut = Vec::with_capacity(v.n + 16);
     let mut prev: Option<[f64; 48]> = None;

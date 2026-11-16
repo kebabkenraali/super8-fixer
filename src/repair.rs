@@ -3,16 +3,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{self, AH, Run};
 use crate::assemble::{self, Fill, FrameJob, NEIGHBOURS, Size};
+use crate::cadence::{Cadence, Film};
 use crate::enhance::{self, Colour, EnhanceSettings, Enhancer, Levels};
 use crate::model::{self, Classifier};
-use crate::video::{Reader, VideoInfo, Writer, parse_range};
+use crate::stabilize::{StabilizeSettings, Stabilizer};
+use crate::video::{Reader, VideoInfo, Writer, parse_range, seek_time};
 
 #[derive(Clone, Debug)]
 pub struct RepairSettings {
@@ -31,17 +32,24 @@ pub struct RepairSettings {
     pub enhance: EnhanceSettings,
     /// cut a border from the top and bottom of the output (hides what the repair left behind)
     pub auto_crop: bool,
-    /// maximum percentage of the frame height that can be auto‑cropped on one side (legacy/fallback; crop uses top/bottom)
-    #[allow(dead_code)]
-    pub max_crop_share: f64,
     /// output folder for the report, the before/after image and the repaired video (None = next to the video)
     pub output_dir: Option<String>,
-    /// maximum percentage of the frame height that can be auto‑cropped on the top side
+    /// largest share of the frame height the auto crop may cut from the top (0 = never cut the top)
     pub max_crop_top_share: f64,
-    /// maximum percentage of the frame height that can be auto‑cropped on the bottom side
+    /// largest share of the frame height the auto crop may cut from the bottom (0 = never cut the bottom)
     pub max_crop_bottom_share: f64,
-    /// scale the output back to the original aspect ratio after cropping
+    /// after cropping, cut the sides in proportion and scale the output back to the original size
     pub preserve_aspect_ratio: bool,
+    /// turn the side-by-side clip 90 degrees clockwise
+    pub rotate_compare: bool,
+    /// work on the real film frames: frames that only repeat the previous one are not processed
+    /// on their own but get the result of the film frame they repeat
+    pub cadence: bool,
+    /// write the video at the film's own rate, without the repeated frames (same length, the sound
+    /// stays in step); otherwise at the rate of the source video
+    pub film_rate: bool,
+    /// steady the picture: gate weave and camera shake
+    pub stabilize: StabilizeSettings,
     pub crf: u32,
     pub preset: String,
     pub gpu: bool,
@@ -80,7 +88,10 @@ impl Default for RepairSettings {
             auto_crop: true,
             output_dir: None,
             preserve_aspect_ratio: true,
-            max_crop_share: 0.10,
+            rotate_compare: false,
+            cadence: true,
+            film_rate: false,
+            stabilize: StabilizeSettings::default(),
             max_crop_top_share: 0.10,
             max_crop_bottom_share: 0.10,
             crf: 16,
@@ -174,6 +185,8 @@ pub struct Analysis {
     pub frame_fixes: BTreeMap<usize, i64>,
     /// frames the classifier judged clearly normal: left as they are in runs ticked by the user
     pub keep: Vec<bool>,
+    /// which video frames are new film frames and which repeat the previous one
+    pub cadence: Cadence,
 }
 
 impl Analysis {
@@ -216,7 +229,39 @@ impl Analysis {
         (analysis::rows_to_px(self.reference[ri], self.info.h) - row as i64).rem_euclid(h)
     }
 
-    /// What to do with every frame under the current decisions and edits.
+    /// The film frames of the video; with `cadence` off every video frame is taken as one.
+    pub fn film(&self, cadence: bool) -> Film {
+        if cadence && self.cadence.ratio.is_some() && self.cadence.repeat.len() == self.path.len() {
+            Film::new(&self.cadence.repeat)
+        } else {
+            Film::plain(self.path.len())
+        }
+    }
+
+    /// What to do with every film frame. The copies of a film frame are the same picture, so one
+    /// job serves them all: that of a copy the user placed by hand, else of a copy that is repaired.
+    pub fn film_jobs(&self, assemble: bool, film: &Film) -> Vec<FrameJob> {
+        let jobs = self.jobs(assemble);
+        if film.len() == jobs.len() {
+            return jobs;
+        }
+        let placed: BTreeSet<usize> = self.frame_fixes.keys().chain(self.edits.iter().flat_map(|e| e.frame_offsets.keys())).copied().collect();
+        (0..film.len())
+            .map(|u| {
+                let copies = film.copies(u);
+                let k = copies.clone().find(|k| placed.contains(k)).or_else(|| copies.clone().find(|&k| jobs[k].changes())).unwrap_or(copies.start);
+                let mut job = jobs[k];
+                // a replacement counts video frames: turn it into film frames
+                if let Some(o) = job.replace {
+                    let src = (k as i64 + o).clamp(0, jobs.len() as i64 - 1) as usize;
+                    job.replace = Some(film.of[src] as i64 - u as i64);
+                }
+                job
+            })
+            .collect()
+    }
+
+    /// What to do with every video frame under the current decisions and edits.
     pub fn jobs(&self, assemble: bool) -> Vec<FrameJob> {
         let mut j = self.run_jobs(assemble);
         // single-frame fixes: a plain vertical roll of an unrecognised frame, the rest of the picture untouched
@@ -273,9 +318,8 @@ impl Analysis {
     /// repair left near the edge: the normal frame line of the gate, and a leftover slip that was
     /// not repaired (a skipped run, or a frame the classifier left as it is) when it still looks
     /// like a frame line. A tracked edge in the picture (a horizon) does not set the cut. At most
-    /// 10 % of the height is cut from one side, so the picture in the middle stays.
+    /// `max_top_share` / `max_bottom_share` of the height is cut from that side; 0 never cuts it.
     pub fn crop(&self, auto: bool, max_top_share: f64, max_bottom_share: f64) -> Crop {
-        // the largest cut on one side, as a share of the height
         const MARGIN: f64 = 0.02; // picture kept past the frame line, as a share of the height
         const LINE_CONF: f32 = 0.45; // a leftover run counts when the tracker is at least this sure
         const LINE_P: f32 = 0.25; // ...or the classifier still gives it this much
@@ -283,9 +327,14 @@ impl Analysis {
         if !auto || h < 64 {
             return Crop::default();
         }
-        // an even number of rows: x264 (yuv420p) needs an even height
-        let cap_top = (((h as f64 * max_top_share) as usize).min(h.saturating_sub(48) / 2) / 2 * 2).max(8);
-        let cap_bottom = (((h as f64 * max_bottom_share) as usize).min(h.saturating_sub(48) / 2) / 2 * 2).max(8);
+        // the largest cut on one side in rows: even (x264, yuv420p), 0 when the side is not to be cut
+        let cap = |share: f64| -> usize {
+            if !(share > 0.0) {
+                return 0;
+            }
+            (((h as f64 * share) as usize).min(h.saturating_sub(48) / 2) / 2 * 2).max(2)
+        };
+        let (cap_top, cap_bottom) = (cap(max_top_share), cap(max_bottom_share));
         let margin = ((h as f64 * MARGIN) as usize).max(8);
         let mut rows: Vec<i64> = Vec::new();
         // the normal frame line at the edge of the picture (the ordinary frames)
@@ -318,7 +367,8 @@ impl Analysis {
                 bottom = bottom.max(((h as i64 - line) as usize + margin).min(cap_bottom));
             }
         }
-        Crop { top: top.div_ceil(2) * 2, bottom: bottom.div_ceil(2) * 2 }
+        // even, and never past the cap
+        Crop { top: (top.div_ceil(2) * 2).min(cap_top), bottom: (bottom.div_ceil(2) * 2).min(cap_bottom) }
     }
 
     /// True when frame `k` of run `ri` is actually rewritten (same rule as `jobs`).
@@ -478,7 +528,17 @@ pub fn analyze(video: &str, a: &RepairSettings) -> Result<Analysis> {
         v.duration / 60.0,
         if v.audio { "yes" } else { "no" }
     ));
-    let (s, hist) = analysis::analyze(&v)?;
+    let analysis::Measured { rows: s, hist, diff } = analysis::analyze(&v)?;
+    let cadence = Cadence::detect(&diff, v.fps);
+    crate::log(&cadence.describe(v.fps));
+    if cadence.jumps > 0 {
+        crate::log(&format!("(The pattern of the repeats changes its phase at {} places: cuts or joins made after the transfer.)", cadence.jumps));
+    }
+    // development aid: SUPER8FIXER_DUMP=1 writes the frame differences and the cadence decisions
+    if std::env::var_os("SUPER8FIXER_DUMP").is_some() {
+        let t: String = (0..diff.len()).map(|i| format!("{i},{:.4},{},{}\n", diff[i], u8::from(cadence.repeat[i]), u8::from(cadence.drop[i]))).collect();
+        let _ = std::fs::write(output_path(video, a.output_dir.as_deref(), "_cadence.csv"), format!("frame,diff,repeat,drop\n{t}"));
+    }
     crate::log("Tracking the frame line...");
     let path = analysis::track(&s);
     let ranges = |x: &[String]| -> Result<Vec<(usize, usize)>> { x.iter().map(|r| parse_range(r, v.fps)).collect() };
@@ -570,7 +630,7 @@ pub fn analyze(video: &str, a: &RepairSettings) -> Result<Analysis> {
     let auto_repair = d.runs.iter().map(|r| r.repair).collect();
     let edits = d.runs.iter().map(RunEdit::for_run).collect();
     let mut an =
-        Analysis { info: v, path, runs: d.runs, reference: d.reference, auto_adjust: vec![0; n], edits, auto_repair, refined: a.refine, keep, frame_fixes: BTreeMap::new() };
+        Analysis { info: v, path, runs: d.runs, reference: d.reference, auto_adjust: vec![0; n], edits, auto_repair, refined: a.refine, keep, frame_fixes: BTreeMap::new(), cadence };
     if a.refine && !an.runs.is_empty() {
         crate::log("Refining the seam positions against neighbouring frames...");
         let jobs: Vec<(usize, usize, Vec<usize>)> = an
@@ -642,51 +702,79 @@ fn cut(frame: &[u8], w: usize, top: usize, out_h: usize) -> Vec<u8> {
 
 type Originals = std::collections::VecDeque<(usize, Vec<u8>)>;
 
-/// Repairs and enhances the frames `start..start+count` (to the end of the video when `count` is
-/// None) and calls `sink(original, result)` for every frame in order. `levels`: colour levels per
-/// frame starting at frame `levels.1`, or one entry for all frames.
+/// Repairs and enhances the film frames `start..start+count` (to the end of the video when
+/// `count` is None) and calls `sink(film frame, original, result)` for every one in order.
+/// Frames that only repeat the previous film frame are not read into the pipeline at all.
+/// `levels`: colour levels per video frame starting at video frame `levels.1`, or one entry for
+/// all frames. `stabilize`: also steady the picture when the settings ask for it (not for single
+/// preview frames: it needs the frames around).
+#[allow(clippy::too_many_arguments)]
 fn process(
     an: &Analysis,
     a: &RepairSettings,
+    film: &Film,
     start: usize,
     count: Option<usize>,
     levels: (Vec<Levels>, usize),
+    stabilize: bool,
     progress: Option<&str>,
-    mut sink: impl FnMut(&[u8], Vec<u8>) -> Result<()>,
+    mut sink: impl FnMut(usize, &[u8], Vec<u8>) -> Result<()>,
 ) -> Result<usize> {
     let v = &an.info;
-    let jobs = an.jobs(a.assemble);
+    let jobs = an.film_jobs(a.assemble, film);
     let k = Size { w: v.w, h: v.h };
     let size = v.w * v.h * 3;
-    let reach = if a.enhance.dust { enhance::REACH } else { 0 };
-    // the dust removal needs `reach` repaired frames on both sides, the repair NEIGHBOURS more
+    let mut stab = (stabilize && a.stabilize.on).then(|| Stabilizer::new(a.stabilize, v.w, v.h));
+    // the dust removal and the stabilization need finished frames on both sides, the repair NEIGHBOURS more
+    let reach = if a.enhance.dust { enhance::REACH } else { 0 } + stab.as_ref().map_or(0, |s| s.reach());
     let lead = start.saturating_sub(reach);
     let end = count.map(|c| start + c);
     let read_from = lead.saturating_sub(NEIGHBOURS);
-    let max_frames = end.map(|e| e + reach + NEIGHBOURS - read_from);
-    let mut r = Reader::new(&v.path, None, "rgb24", size, (read_from > 0).then(|| read_from as f64 / v.fps), max_frames)?;
-    let mut enh = a.enhance.active().then(|| Enhancer::new(a.enhance, v.w, v.h, levels.0, levels.1).starting_at(lead));
+    let read_to = end.map_or(film.len(), |e| (e + reach + NEIGHBOURS).min(film.len()));
+    let mut video_frame = film.first.get(read_from).copied().unwrap_or(0);
+    let mut r = Reader::new(&v.path, None, "rgb24", size, seek_time(video_frame, v.fps), None)?;
+    let mut film_frame = read_from;
+    // the next film frame from the reader: the repeats are skipped
+    let mut next = move || -> Option<Vec<u8>> {
+        while film_frame < read_to {
+            let b = r.next_frame()?;
+            let new = film.first[film_frame] == video_frame;
+            video_frame += 1;
+            if new {
+                film_frame += 1;
+                return Some(b);
+            }
+        }
+        None
+    };
+    // colour levels of the film frames from `lead` on
+    let lv: Vec<Levels> = if levels.0.len() <= 1 {
+        levels.0
+    } else {
+        (lead..read_to).map(|u| levels.0[film.first[u].saturating_sub(levels.1).min(levels.0.len() - 1)]).collect()
+    };
+    let mut enh = a.enhance.active().then(|| Enhancer::new(a.enhance, v.w, v.h, lv, lead).starting_at(lead));
     let mut originals: Originals = Default::default();
     let mut done = 0usize;
     let mut emit = |outs: Vec<Vec<u8>>, originals: &mut Originals, done: &mut usize| -> Result<()> {
         for o in outs {
             let (i, orig) = originals.pop_front().unwrap();
             if i >= start && end.is_none_or(|e| i < e) {
-                sink(&orig, o)?;
+                sink(i, &orig, o)?;
                 *done += 1;
             }
         }
         Ok(())
     };
     const BATCH: usize = 24;
-    // window[0] = frame `pos - NEIGHBOURS`
+    // window[0] = film frame `pos - NEIGHBOURS`
     let mut window: Vec<Option<Vec<u8>>> = vec![None; NEIGHBOURS - (lead - read_from)];
     let mut pos = lead;
     let mut ended = false;
     loop {
         crate::check_stop()?;
         while !ended && window.len() < NEIGHBOURS + BATCH + NEIGHBOURS {
-            match r.next_frame() {
+            match next() {
                 Some(b) => window.push(Some(b)),
                 None => ended = true,
             }
@@ -707,38 +795,56 @@ fn process(
         };
         for (d, f) in repaired.into_iter().enumerate() {
             originals.push_back((pos + d, window[NEIGHBOURS + d].clone().unwrap()));
-            let outs = match &mut enh {
+            let mut outs = match &mut enh {
                 Some(e) => e.push(f),
                 None => vec![f],
             };
+            if let Some(s) = &mut stab {
+                outs = outs.into_iter().flat_map(|f| s.push(f)).collect();
+            }
             emit(outs, &mut originals, &mut done)?;
         }
         pos += n;
         if let Some(p) = progress {
-            let total = count.unwrap_or(v.n);
-            crate::progress(&format!("{p}: {done} / {total} frames"), done, total.max(done));
+            let total = count.unwrap_or(film.len());
+            crate::progress(&format!("{p}: {done} / {total} film frames"), done, total.max(done));
         }
         if ended {
             break;
         }
         window.drain(..n);
     }
-    if let Some(e) = &mut enh {
-        let outs = e.finish();
-        emit(outs, &mut originals, &mut done)?;
-        if a.enhance.dust && progress.is_some() {
+    let mut outs = enh.as_mut().map_or(vec![], |e| e.finish());
+    if let Some(s) = &mut stab {
+        outs = outs.into_iter().flat_map(|f| s.push(f)).collect();
+        outs.extend(s.finish());
+    }
+    emit(outs, &mut originals, &mut done)?;
+    if progress.is_some() {
+        if let Some(e) = enh.as_ref().filter(|_| a.enhance.dust) {
             crate::log(&format!("Dust and dirt: {} spots removed.", e.spots));
+        }
+        if let Some(s) = &stab {
+            crate::log(&s.summary());
+            // development aid: SUPER8FIXER_DUMP=1 writes what the stabilizer measured and did
+            if std::env::var_os("SUPER8FIXER_DUMP").is_some() {
+                let t: String = s.trace.iter().map(|r| format!("{:.3},{:.3},{:.4},{:.3},{},{:.3},{:.3}\n", r[0], r[1], r[2], r[3], r[4], r[5], r[6])).collect();
+                let _ = std::fs::write(output_path(&v.path, a.output_dir.as_deref(), "_stabilize.csv"), format!("step_x,step_y,peak,off,reliable,move_x,move_y\n{t}"));
+            }
         }
     }
     Ok(done)
 }
 
-/// One repaired and enhanced frame for the preview, at full size.
+/// One repaired and enhanced frame for the preview, at full size. The stabilization is not
+/// shown: it needs the frames around, and shows only in motion (see the side-by-side clip).
 pub fn preview(an: &Analysis, i: usize, a: &RepairSettings) -> Result<Preview> {
     let v = &an.info;
+    let film = an.film(a.cadence);
+    let u = film.of.get(i).copied().ok_or_else(|| anyhow::anyhow!("frame {i} is outside the video"))?;
     let levels = if a.enhance.colour != Colour::Off { local_levels(v, i)? } else { vec![] };
     let mut res = None;
-    process(an, a, i, Some(1), (levels, 0), None, |o, f| {
+    process(an, a, &film, u, Some(1), (levels, 0), false, None, |_, o, f| {
         res = Some((o.to_vec(), f));
         Ok(())
     })?;
@@ -746,7 +852,7 @@ pub fn preview(an: &Analysis, i: usize, a: &RepairSettings) -> Result<Preview> {
     let c = an.crop(a.auto_crop, a.max_crop_top_share, a.max_crop_bottom_share);
     let h = an.out_h(c);
     let repaired = cut(&repaired, v.w, c.top, h);
-    let s = an.jobs(a.assemble).get(i).map(|j| j.shift).unwrap_or(0);
+    let s = an.film_jobs(a.assemble, &film).get(u).map(|j| j.shift).unwrap_or(0);
     let seam = (s != 0).then(|| ((v.h - s) % v.h, s));
     Ok(Preview { original, repaired, w: v.w, h, seam })
 }
@@ -754,7 +860,7 @@ pub fn preview(an: &Analysis, i: usize, a: &RepairSettings) -> Result<Preview> {
 /// Colour levels from a few frames around `i` (one entry, used for all frames).
 fn local_levels(v: &VideoInfo, i: usize) -> Result<Vec<Levels>> {
     let a = i.saturating_sub(6);
-    let mut r = Reader::new(&v.path, None, "rgb24", v.w * v.h * 3, Some(a as f64 / v.fps), Some(13))?;
+    let mut r = Reader::new(&v.path, None, "rgb24", v.w * v.h * 3, seek_time(a, v.fps), Some(13))?;
     let mut f = Vec::new();
     while let Some(b) = r.next_frame() {
         f.push(b);
@@ -793,43 +899,67 @@ pub fn before_after(an: &Analysis, path: &str, a: &RepairSettings) -> Result<()>
 /// Renders the repaired (and enhanced) video.
 pub fn render(an: &Analysis, a: &RepairSettings, out: &str) -> Result<usize> {
     let v = &an.info;
-    let c = an.crop(a.auto_crop, a.max_crop_top_share, a.max_crop_bottom_share);
-    let h = an.out_h(c);
+    let film = an.film(a.cadence);
+    let mut c = an.crop(a.auto_crop, a.max_crop_top_share, a.max_crop_bottom_share);
     if c.is_off() {
         crate::log("Auto crop: nothing to cut (the frame line stays at the edge of the picture).");
     } else {
-        crate::log(&format!("Auto crop: {}x{} -> {}x{} (top {} px, bottom {} px)", v.w, v.h, v.w, h, c.top, c.bottom));
+        crate::log(&format!("Auto crop: {}x{} -> {}x{} (top {} px, bottom {} px)", v.w, v.h, v.w, an.out_h(c), c.top, c.bottom));
     }
+    // the stabilization moves the picture by at most its border, which is cut from every side
+    let (side, rows) = if a.stabilize.on { a.stabilize.border_px(v.w, v.h) } else { (0, 0) };
+    if a.stabilize.on {
+        c.top += rows;
+        c.bottom += rows;
+        crate::log(&format!("Stabilization: {side} px are cut from the sides and {rows} px from the top and the bottom."));
+    }
+    let h = an.out_h(c);
     let levels = if a.enhance.colour != Colour::Off { enhance::colour_levels(v, 0, None)? } else { vec![] };
     let mut ov = v.clone();
     ov.h = h;
-    let mut w = Writer::new(out, &ov, a.crf, &a.preset, v.audio.then_some(v.path.as_str()))?;
-    let n = process(an, a, 0, None, (levels, 0), Some("Rendering"), |_, f| w.write(&cut(&f, v.w, c.top, h)))?;
-    w.finish()?;
-    if a.preserve_aspect_ratio && c.top + c.bottom > 0 {
-        // scale the output back to the original aspect ratio
-        let original_ratio = v.w as f64 / v.h as f64;
-        let cropped_ratio = v.w as f64 / h as f64;
-        if (original_ratio - cropped_ratio).abs() > 0.01 {
-            let out_path = Path::new(out);
-            let tmp = out_path.with_extension("tmp.mp4");
-            let tmp_path = tmp.to_string_lossy().into_owned();
-            crate::log(&format!("Resizing to preserve aspect ratio: {}x{} -> {}x{}", v.w, h, v.w, v.h));
-            let mut cmd = Command::new(crate::video::program("ffmpeg")?);
-            let vf = format!("scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}/2:(ow-iw)/2:(oh-ih)/2", v.w, v.h, v.w, v.h);
-            cmd.args(["-y", "-i", out, "-vf", &vf, "-c:v", "libx264", "-crf", &a.crf.to_string(), "-preset", &a.preset, "-pix_fmt", "yuv420p", "-movflags", "+faststart", &tmp_path]);
-            let output = cmd.output()?;
-            if output.status.success() {
-                std::fs::rename(&tmp_path, out)?;
-                crate::log(&format!("Resized to {}x{}", v.w, v.h));
-            } else {
-                crate::log(&format!("Resize failed: {}", String::from_utf8_lossy(&output.stderr)));
-                std::fs::remove_file(&tmp_path).ok();
-            }
-        }
+    // the film's own rate: only the film frames are written, the length stays the same
+    let film_rate = a.film_rate && film.len() < an.path.len();
+    if film_rate {
+        ov.fps_text = an.cadence.film_rate_text(v);
+        crate::log(&format!("Frame rate: the film's own {:.2} fps, without the repeated frames ({}).", an.cadence.film_fps(v.fps), ov.fps_text));
+    } else if film.len() < an.path.len() {
+        crate::log(&format!("Frame rate: {:.2} fps as in the video; the {} film frames are processed once and the repeats are put back.", v.fps, film.len()));
     }
-    crate::log(&format!("Done: {out} ({n} frames)"));
-    Ok(n)
+    // the sides are cut and the original size restored in the same encoding pass
+    let filter = output_filter(v.w, v.h, h, side, a.preserve_aspect_ratio);
+    if a.preserve_aspect_ratio && filter.is_some() {
+        crate::log(&format!("Preserve aspect ratio: the sides are cut in proportion and the picture is scaled back to {}x{}.", v.w, v.h));
+    }
+    let mut w = Writer::new(out, &ov, a.crf, &a.preset, v.audio.then_some(v.path.as_str()), filter.as_deref())?;
+    let mut written = 0usize;
+    process(an, a, &film, 0, None, (levels, 0), true, Some("Rendering"), |u, _, f| {
+        let img = cut(&f, v.w, c.top, h);
+        let times = if film_rate { usize::from(!an.cadence.drop[film.first[u]]) } else { film.copies(u).len() };
+        for _ in 0..times {
+            w.write(&img)?;
+        }
+        written += times;
+        Ok(())
+    })?;
+    w.finish()?;
+    crate::log(&format!("Done: {out} ({written} frames)"));
+    Ok(written)
+}
+
+/// ffmpeg filter for a `w` x `out_h` picture (rows cut from the top and bottom of a `w` x `h`
+/// frame). `side` columns are cut from both sides in any case (the stabilization border). With
+/// `preserve` the sides are cut in the same proportion as the height and the picture is scaled
+/// back to `w` x `h`, so nothing is distorted. None when there is nothing to do.
+pub fn output_filter(w: usize, h: usize, out_h: usize, side: usize, preserve: bool) -> Option<String> {
+    let widest = w.saturating_sub(2 * side).max(2);
+    if preserve && out_h < h && h > 0 {
+        let cw = (((out_h as f64 * w as f64 / h as f64).round() as usize) / 2 * 2).clamp(2, widest);
+        Some(format!("crop={cw}:{out_h}:{}:0,scale={w}:{h}:flags=lanczos,setsar=1", (w - cw) / 2))
+    } else if side > 0 {
+        Some(format!("crop={widest}:{out_h}:{side}:0"))
+    } else {
+        None
+    }
 }
 
 /// A side-by-side clip of `seconds` around frame `centre`: the original on the left, the result on
@@ -837,8 +967,9 @@ pub fn render(an: &Analysis, a: &RepairSettings, out: &str) -> Result<usize> {
 /// returns the path.
 pub fn compare_clip(an: &Analysis, a: &RepairSettings, centre: usize, seconds: f64, out_dir: Option<&Path>) -> Result<String> {
     let v = &an.info;
-    let len = ((seconds * v.fps).round() as usize).clamp(1, v.n.max(1));
-    let start = centre.saturating_sub(len / 2).min(v.n.saturating_sub(len));
+    let total = an.path.len().max(1);
+    let len = ((seconds * v.fps).round() as usize).clamp(1, total);
+    let start = centre.saturating_sub(len / 2).min(total - len);
     let secs = (centre as f64 / v.fps) as u64;
     let stem = stem(&v.path);
     let suffix = format!("_compare_{:02}m{:02}s.mp4", secs / 60, secs % 60);
@@ -852,10 +983,15 @@ pub fn compare_clip(an: &Analysis, a: &RepairSettings, centre: usize, seconds: f
     let mut sv = v.clone();
     sv.w = v.w * 2;
     sv.h = h;
-    let mut w = Writer::new(&out, &sv, a.crf.max(18), "fast", None)?;
+    let mut w = Writer::new(&out, &sv, a.crf.max(18), "fast", None, a.rotate_compare.then_some("transpose=1"))?;
     let row = v.w * 3;
     let scale = (h / 180).max(2) as u32;
-    let n = process(an, a, start, Some(len), (levels, start), Some("Side-by-side clip"), |o, f| {
+    // the film frames shown in the video frames start..start+len; every one is written as many
+    // times as the video shows it
+    let film = an.film(a.cadence);
+    let (first, last) = (film.of[start], film.of[start + len - 1]);
+    let mut n = 0usize;
+    process(an, a, &film, first, Some(last + 1 - first), (levels, start), true, Some("Side-by-side clip"), |u, o, f| {
         let left = cut(o, v.w, c.top, h);
         let right = cut(&f, v.w, c.top, h);
         let mut both = vec![0u8; sv.w * h * 3];
@@ -866,39 +1002,15 @@ pub fn compare_clip(an: &Analysis, a: &RepairSettings, centre: usize, seconds: f
         let mut img = image::RgbImage::from_raw(sv.w as u32, h as u32, both).unwrap();
         crate::font::label(&mut img, 8 * scale, 8 * scale, "ORIGINAL", scale);
         crate::font::label(&mut img, v.w as u32 + 8 * scale, 8 * scale, "REPAIRED", scale);
-        w.write(img.as_raw())
+        let copies = film.copies(u);
+        for _ in copies.start.max(start)..copies.end.min(start + len) {
+            w.write(img.as_raw())?;
+            n += 1;
+        }
+        Ok(())
     })?;
     w.finish()?;
-    // Rotate the clip 90 degrees clockwise so that the output is easier to view
-    // on a horizontal screen. This is optional and can be disabled by
-    // commenting out the block.
-    #[cfg(target_os = "windows")]
-    {
-        use std::path::Path;
-        let tmp = Path::new(&out).with_extension("rot.mp4");
-        let tmp_path = tmp.to_string_lossy().into_owned();
-        let mut cmd = Command::new(crate::video::program("ffmpeg")?);
-        cmd.args([
-            "-y",
-            "-i",
-            &out,
-            "-vf",
-            "transpose=1",
-            &tmp_path,
-        ]);
-        let output = cmd.output()?;
-        if output.status.success() {
-            std::fs::rename(&tmp_path, &out)?;
-            crate::log(&format!("Rotated clip: {out}"));
-        } else {
-            crate::log(&format!(
-                "Rotation failed for {}: {}",
-                out,
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-    }
-    crate::log(&format!("Side‑by‑side clip: {out} ({n} frames)"));
+    crate::log(&format!("Side-by-side clip: {out} ({n} frames)"));
     Ok(out)
 }
 
@@ -932,21 +1044,105 @@ mod tests {
             refined: false,
             frame_fixes: BTreeMap::new(),
             keep: vec![],
+            cadence: Cadence::default(),
         }
     }
 
-    // The following two tests previously checked the old crop implementation.
-    // They are no longer needed.
+    /// Frame line `px` rows from the top of a 1000-row frame, as an analysis row.
+    fn line(px: usize) -> i32 {
+        (px * AH / 1000) as i32
+    }
 
     #[test]
     fn crop_hides_a_frame_line_at_the_top_and_respects_the_limit() {
         let mut an = analysis(1000);
         an.reference.push(30); // about 56 px from the top
         let c = an.crop(true, 0.10, 0.10);
-        assert!(c.top > 0, "top = {}", c.top);
-        assert!(c.top <= 150, "top = {} exceeds 15 % of 1000", c.top);
+        // the line plus the 2 % margin
+        assert!((70..=80).contains(&c.top), "top = {}", c.top);
         assert_eq!(c.top % 2, 0);
         assert_eq!(c.bottom, 0);
+    }
+
+    #[test]
+    fn crop_never_cuts_more_than_the_share_of_each_side() {
+        let mut an = analysis(1000);
+        an.reference.push(line(90)); // would need 90 + 20 rows
+        assert_eq!(an.crop(true, 0.10, 0.10).top, 100);
+        assert_eq!(an.crop(true, 0.20, 0.10).top, 110);
+        // a small cap that the line is outside of: nothing to hide within the limit
+        assert_eq!(an.crop(true, 0.05, 0.10).top, 0);
+        let mut an = analysis(1000);
+        an.reference.push(line(990)); // 10 rows from the bottom, would need 10 + 20 rows
+        assert_eq!(an.crop(true, 0.10, 0.10), Crop { top: 0, bottom: 32 });
+        assert_eq!(an.crop(true, 0.10, 0.015), Crop { top: 0, bottom: 14 });
+    }
+
+    #[test]
+    fn a_zero_share_never_cuts_that_side() {
+        let mut an = analysis(1000);
+        an.reference.push(0); // the frame line exactly at the top edge
+        assert_eq!(an.crop(true, 0.0, 0.10).top, 0);
+        assert!(an.crop(true, 0.10, 0.10).top > 0);
+        let mut an = analysis(1000);
+        an.reference.push(line(995));
+        assert_eq!(an.crop(true, 0.10, 0.0), Crop::default());
+        assert_eq!(an.crop(true, 0.0, 0.0), Crop::default());
+    }
+
+    #[test]
+    fn crop_is_off_without_auto() {
+        let mut an = analysis(1000);
+        an.reference.push(30);
+        assert_eq!(an.crop(false, 0.10, 0.10), Crop::default());
+    }
+
+    #[test]
+    fn output_filter_cuts_the_sides_in_proportion_and_restores_the_size() {
+        assert_eq!(output_filter(1440, 1080, 1080, 0, true), None);
+        // 1034 / 1080 of the width: 1378.67 -> 1378 (even), centred
+        assert_eq!(output_filter(1440, 1080, 1034, 0, true).as_deref(), Some("crop=1378:1034:31:0,scale=1440:1080:flags=lanczos,setsar=1"));
+        assert_eq!(output_filter(1920, 1080, 876, 0, true).as_deref(), Some("crop=1556:876:182:0,scale=1920:1080:flags=lanczos,setsar=1"));
+        assert_eq!(output_filter(1440, 1080, 1034, 0, false), None);
+    }
+
+    #[test]
+    fn output_filter_cuts_the_stabilization_border_from_the_sides() {
+        // 2 % border: 22 rows from the top and the bottom, 28 columns from both sides
+        assert_eq!(output_filter(1440, 1080, 1036, 28, false).as_deref(), Some("crop=1384:1036:28:0"));
+        // in proportion the sides lose 30 columns each, which covers the border
+        assert_eq!(output_filter(1440, 1080, 1036, 28, true).as_deref(), Some("crop=1380:1036:30:0,scale=1440:1080:flags=lanczos,setsar=1"));
+        // the proportional cut is never narrower than the border
+        assert_eq!(output_filter(1440, 1080, 1078, 28, true).as_deref(), Some("crop=1384:1078:28:0,scale=1440:1080:flags=lanczos,setsar=1"));
+    }
+
+    #[test]
+    fn the_copies_of_a_film_frame_share_one_job() {
+        let mut an = analysis(1000);
+        an.path = vec![0, 0, 270, 270, 0, 0];
+        an.runs = vec![Run { start: 2, end: 4, confidence: 0.9, position: 270, repair: true, p: None, manual: false, splice: None, note: String::new() }];
+        an.reference = vec![0];
+        an.auto_adjust = vec![0; 6];
+        an.edits = vec![RunEdit { start: 2, end: 4, ..Default::default() }];
+        an.auto_repair = vec![true];
+        // frame 3 repeats frame 2; the classifier left frame 2 alone but not its copy
+        an.keep = vec![false, false, true, false, false, false];
+        an.cadence = Cadence { repeat: vec![false, true, false, true, false, false], drop: vec![false; 6], ratio: Some((2, 3)), jumps: 0 };
+        let film = an.film(true);
+        assert_eq!(film.first, vec![0, 2, 4, 5]);
+        let jobs = an.film_jobs(true, &film);
+        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs[1].shift, 500);
+        assert!(!jobs[0].changes() && !jobs[2].changes());
+        // the user placed the seam of frame 2 by hand: that copy decides
+        an.edits[0].frame_offsets.insert(2, -100);
+        assert_eq!(an.film_jobs(true, &film)[1].shift, 400);
+        // a splice replacement counts film frames
+        an.edits[0].frame_offsets.clear();
+        an.runs[0].splice = Some(1);
+        assert_eq!(an.film_jobs(true, &film)[1].replace, Some(-1));
+        // without the cadence every video frame is its own film frame
+        assert_eq!(an.film(false).len(), 6);
     }
 
     #[test]
@@ -988,9 +1184,6 @@ mod tests {
         assert_eq!(output_path("C:\\films\\My film.mp4", Some(""), "_repaired.mp4"), "C:\\films\\My film_repaired.mp4");
         assert_eq!(output_path("C:\\films\\My film.mp4", Some("D:\\out"), "_repaired.mp4"), "D:\\out\\My film_repaired.mp4");
     }
-
-    // The crop function no longer uses a fixed MAX_SHARE constant, so this
-    // test is no longer needed.
 
 }
 

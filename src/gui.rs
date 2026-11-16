@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::assemble::Fill;
 use crate::repair::{self, Analysis, Preview, RepairSettings};
 use crate::enhance::{Colour, EnhanceSettings};
+use crate::stabilize::StabilizeSettings;
 use crate::video::timestamp;
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -39,9 +40,10 @@ struct Settings {
     #[serde(default = "default_on")]
     preserve_aspect_ratio: bool,
     crf: u32,
-    /// maximum percentage of the frame height that can be auto‑cropped on one side (default 10 %)
-    #[serde(default = "default_max_share")]
-    max_crop_share: f64,
+    /// turn the side-by-side clip 90 degrees clockwise
+    #[serde(default)]
+    rotate_compare: bool,
+    /// largest share of the height the auto crop cuts from the top / the bottom (0 = never)
     #[serde(default = "default_max_share")]
     max_crop_top_share: f64,
     #[serde(default = "default_max_share")]
@@ -49,6 +51,19 @@ struct Settings {
     preset: String,
     gpu: bool,
     show_seam: bool,
+    /// work on the real film frames (frames that only repeat the previous one are found)
+    #[serde(default = "default_on")]
+    cadence: bool,
+    /// write the video at the film's own rate, without the repeated frames
+    #[serde(default)]
+    film_rate: bool,
+    /// steady the picture: gate weave and camera shake
+    #[serde(default)]
+    stabilize: bool,
+    #[serde(default = "default_smoothing")]
+    stabilize_smoothing: f32,
+    #[serde(default = "default_border")]
+    stabilize_border: f32,
 }
 
 impl Default for Settings {
@@ -67,20 +82,31 @@ impl Default for Settings {
             colour: e.colour,
             auto_crop: true,
             output_dir: String::new(),
-             preserve_aspect_ratio: true,
-             crf: r.crf,
-             max_crop_share: 0.10,
-             max_crop_top_share: 0.10,
-             max_crop_bottom_share: 0.10,
-             preset: r.preset,
+            preserve_aspect_ratio: true,
+            crf: r.crf,
+            max_crop_top_share: 0.10,
+            max_crop_bottom_share: 0.10,
+            rotate_compare: false,
+            preset: r.preset,
             gpu: true,
             show_seam: true,
+            cadence: r.cadence,
+            film_rate: r.film_rate,
+            stabilize: r.stabilize.on,
+            stabilize_smoothing: r.stabilize.smoothing,
+            stabilize_border: r.stabilize.border,
         }
     }
 }
 
 fn default_on() -> bool {
     true
+}
+fn default_smoothing() -> f32 {
+    StabilizeSettings::default().smoothing
+}
+fn default_border() -> f32 {
+    StabilizeSettings::default().border
 }
 fn default_max_share() -> f64 {
     0.10
@@ -125,9 +151,12 @@ impl Settings {
             enhance: EnhanceSettings { dust: self.dust, dust_strength: self.dust_strength, colour: self.colour },
             auto_crop: self.auto_crop,
             preserve_aspect_ratio: self.preserve_aspect_ratio,
-            max_crop_share: self.max_crop_share,
             max_crop_top_share: self.max_crop_top_share,
             max_crop_bottom_share: self.max_crop_bottom_share,
+            rotate_compare: self.rotate_compare,
+            cadence: self.cadence,
+            film_rate: self.film_rate,
+            stabilize: StabilizeSettings { on: self.stabilize, smoothing: self.stabilize_smoothing, border: self.stabilize_border },
             output_dir: Some(self.output_dir.clone()),
             crf: self.crf,
             preset: self.preset.clone(),
@@ -394,13 +423,8 @@ impl App {
     fn compare_clip(&mut self) {
         let Some(an) = self.analysis.clone() else { return };
         let a = self.s.repair();
-        // Pick a random frame within the video duration.
-        let frame = {
-            let now = std::time::SystemTime::now();
-            let dur = now.duration_since(std::time::UNIX_EPOCH).unwrap();
-            let seed = dur.as_secs() as usize ^ dur.subsec_nanos() as usize;
-            seed % an.info.n
-        };
+        // the frame shown in the preview
+        let frame = self.frame.min(an.info.n.saturating_sub(1));
         let out_dir = self.s.chosen_output_dir();
         if let Some(d) = &out_dir {
             if let Err(e) = std::fs::create_dir_all(d) {
@@ -531,7 +555,8 @@ impl App {
         });
         ui.separator();
         ui.heading("Picture");
-        let before = (self.s.dust, self.s.dust_strength, self.s.colour, self.s.auto_crop);
+        let picture = |s: &Settings| (s.dust, s.dust_strength, s.colour, s.auto_crop, s.max_crop_top_share, s.max_crop_bottom_share, s.cadence);
+        let before = picture(&self.s);
         ui.add_enabled_ui(!busy, |ui| {
             ui.checkbox(&mut self.s.dust, "Remove dust and dirt")
                 .on_hover_text("Removes spots that are in one film frame only (dust, hairs, dirt). Moving objects are left alone.");
@@ -553,15 +578,17 @@ impl App {
                 .on_hover_text("Natural: removes the colour cast of faded film and restores contrast. Vivid: stronger contrast and colours.");
             });
              ui.checkbox(&mut self.s.auto_crop, "Auto crop top and bottom")
-                 .on_hover_text("Cuts the top and the bottom so the gate line, and a leftover slip near the edge, stay out of the picture. A horizon does not set the cut. At most 15 % of the height on one side. The yellow lines in Before show the cut.");
+                 .on_hover_text("Cuts the top and the bottom so the gate line, and a leftover slip near the edge, stay out of the picture. A horizon does not set the cut. The sliders set the most that is cut from each side. The yellow lines in Before show the cut.");
              if self.s.auto_crop {
                  ui.horizontal(|ui| {
-                     ui.label("Top crop %");
-                     ui.add(egui::Slider::new(&mut self.s.max_crop_top_share, 0.0..=0.2).custom_formatter(|n, _| format!("{:.0}%", n * 100.0)));
+                     ui.label("Top, at most");
+                     ui.add(egui::Slider::new(&mut self.s.max_crop_top_share, 0.0..=0.2).step_by(0.005).custom_formatter(|n, _| format!("{:.1} %", n * 100.0)))
+                         .on_hover_text("The most the auto crop cuts from the top, as a share of the height. 0 never cuts the top.");
                  });
                  ui.horizontal(|ui| {
-                     ui.label("Bottom crop %");
-                     ui.add(egui::Slider::new(&mut self.s.max_crop_bottom_share, 0.0..=0.2).custom_formatter(|n, _| format!("{:.0}%", n * 100.0)));
+                     ui.label("Bottom, at most");
+                     ui.add(egui::Slider::new(&mut self.s.max_crop_bottom_share, 0.0..=0.2).step_by(0.005).custom_formatter(|n, _| format!("{:.1} %", n * 100.0)))
+                         .on_hover_text("The most the auto crop cuts from the bottom, as a share of the height. 0 never cuts the bottom.");
                  });
              }
             if let Some(an) = &self.analysis {
@@ -576,7 +603,39 @@ impl App {
                 ui.label(RichText::new(note).small().color(Color32::GRAY));
             }
         });
-        if before != (self.s.dust, self.s.dust_strength, self.s.colour, self.s.auto_crop) {
+        ui.separator();
+        ui.heading("Film frames");
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.checkbox(&mut self.s.cadence, "Work on the real film frames")
+                .on_hover_text("Film shot at 16-24 frames per second is usually digitized into a 25 or 30 fps video by repeating some frames. The repeats are found, the repair, the dust removal and the stabilization are done on the real film frames, and the repeats are put back when the video is written. Off: every video frame is processed on its own.");
+            if let Some(an) = &self.analysis {
+                let note = match an.cadence.ratio {
+                    Some((m, p)) => format!("{:.2} fps film in a {:.2} fps video: {} of every {p} frames are repeats", an.cadence.film_fps(an.info.fps), an.info.fps, p - m),
+                    None => "no repeated frames: every video frame is a film frame".to_string(),
+                };
+                ui.label(RichText::new(note).small().color(Color32::GRAY));
+            }
+            let found = self.analysis.as_ref().is_none_or(|an| an.cadence.ratio.is_some());
+            ui.add_enabled_ui(self.s.cadence && found, |ui| {
+                ui.checkbox(&mut self.s.film_rate, "Write at the film's own frame rate")
+                    .on_hover_text("Leaves the repeated frames out, so the repaired video runs at the film's own rate (for example 18 fps) and every frame is a real film frame. The length stays the same and the sound stays in step. Off: the same frame rate as the source video.");
+            });
+            ui.checkbox(&mut self.s.stabilize, "Stabilize the picture")
+                .on_hover_text("Steadies gate weave (the film never sits in exactly the same place twice) and camera shake; pans stay. The picture is moved by at most the border, which is cut from every side of the repaired video. Not shown in the Before/After pictures: make a side-by-side clip to see it.");
+            if self.s.stabilize {
+                ui.horizontal(|ui| {
+                    ui.label("Smoothing");
+                    ui.add(egui::Slider::new(&mut self.s.stabilize_smoothing, 1.0..=12.0).step_by(0.5))
+                        .on_hover_text("How many film frames the path of the picture is smoothed over. Low: only the frame-to-frame weave is removed. High: slower camera shake too.");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Border");
+                    ui.add(egui::Slider::new(&mut self.s.stabilize_border, 0.005..=0.05).step_by(0.005).custom_formatter(|n, _| format!("{:.1} %", n * 100.0)))
+                        .on_hover_text("The most the picture is moved, as a share of its width and height. This much is cut from every side of the repaired video.");
+                });
+            }
+        });
+        if before != picture(&self.s) {
             self.request_preview(self.frame);
         }
         ui.separator();
@@ -596,7 +655,9 @@ impl App {
         });
         ui.checkbox(&mut self.s.gpu, "Use the GPU for the classifier (DirectML)");
         ui.checkbox(&mut self.s.preserve_aspect_ratio, "Preserve aspect ratio")
-            .on_hover_text("After cropping the top and the bottom, scales the output back to the original aspect ratio so the picture is not distorted.");
+            .on_hover_text("After cropping the top and the bottom, cuts the sides in the same proportion and scales the picture back to the original size, so the output keeps the size and shape of the original and nothing is stretched. Off: the output is the cropped size.");
+        ui.checkbox(&mut self.s.rotate_compare, "Rotate the side-by-side clip 90\u{b0}")
+            .on_hover_text("Turns the side-by-side clip 90 degrees clockwise, for viewing on an upright screen.");
 
             ui.horizontal(|ui| {
                 ui.label("Output folder");
@@ -1127,6 +1188,17 @@ mod tests {
         let s: Settings = serde_json::from_str("{}").unwrap();
         assert!(s.output_dir.is_empty());
         assert!(s.auto_crop);
+        assert!(!s.rotate_compare);
+    }
+
+    #[test]
+    fn settings_of_1_5_0_are_read_and_the_crop_limits_reach_the_repair() {
+        // 1.5.0 also wrote "max_crop_share", which is no longer used
+        let s: Settings = serde_json::from_str(r#"{"max_crop_share":0.1,"max_crop_top_share":0.0,"max_crop_bottom_share":0.015}"#).unwrap();
+        let r = s.repair();
+        assert_eq!(r.max_crop_top_share, 0.0);
+        assert_eq!(r.max_crop_bottom_share, 0.015);
+        assert!(!r.rotate_compare);
     }
 }
 

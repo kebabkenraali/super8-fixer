@@ -217,7 +217,8 @@ impl Drop for Reader {
     }
 }
 
-/// x264 writer; audio is copied from the source when one is given.
+/// x264 writer; audio is copied from the source when one is given. `filter` is an ffmpeg video
+/// filter applied to the frames before encoding (scaling, rotation), in the same encoding pass.
 pub struct Writer {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -225,11 +226,14 @@ pub struct Writer {
 }
 
 impl Writer {
-    pub fn new(path: &str, v: &VideoInfo, crf: u32, preset: &str, audio_source: Option<&str>) -> Result<Writer> {
+    pub fn new(path: &str, v: &VideoInfo, crf: u32, preset: &str, audio_source: Option<&str>, filter: Option<&str>) -> Result<Writer> {
         let mut c = command("ffmpeg")?;
         c.args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{}x{}", v.w, v.h), "-r", &v.fps_text, "-i", "-"]);
         if let Some(a) = audio_source {
             c.arg("-i").arg(a).args(["-map", "0:v", "-map", "1:a", "-c:a", "copy"]);
+        }
+        if let Some(f) = filter {
+            c.args(["-vf", f]);
         }
         c.args(["-c:v", "libx264", "-crf", &crf.to_string(), "-preset", preset, "-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
         c.arg(path);
@@ -254,6 +258,12 @@ impl Writer {
         }
         Ok(())
     }
+}
+
+/// Time to seek to so that a reader starts exactly at video frame `i`: half a frame early, as a
+/// time right on a frame boundary can round to either side.
+pub fn seek_time(i: usize, fps: f64) -> Option<f64> {
+    (i > 0).then(|| (i as f64 - 0.5) / fps)
 }
 
 /// "mm:ss.ss"
