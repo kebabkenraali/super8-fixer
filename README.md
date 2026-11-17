@@ -41,7 +41,30 @@ A local Windows application (GUI + command line) for repairing digitized **Super
   moved onto a smooth path with sub-pixel accuracy. Where the movement cannot be measured reliably
   (cuts, blur, dark or flat pictures) the frames are left exactly as they are. The picture is moved
   by at most the *Border* (2 % by default), which is cut from every side of the repaired video.
-  The stabilization shows in the side-by-side clip, not in the Before/After pictures.
+  The stabilization shows in the side-by-side clip, not in the Before/After pictures; the clip cuts
+  the same border from both halves. Dark and flat pictures, which have too little detail for a
+  reliable measurement, are left as they are, and the correction of slow camera shake approaches the
+  border gradually and changes only so fast, so the picture does not slide when the camera moves
+  violently.
+- **Side-by-side of the whole video**: *Side-by-side length* under Output chooses how much
+  **3. Side-by-side** writes: 10 seconds, 30 seconds, 1 minute, 5 minutes or the whole video. The
+  whole video keeps its sound and is written as `video_compare_full.mp4` (`compare VIDEO --all` on
+  the command line). It takes about as long as the repair and the file is large, about 90 MB per
+  minute for a 1440 x 1080 source.
+- **Fewer needless repairs near the edge**: when the frame line only drifts a few rows past the
+  edge limit and the auto crop hides it anyway, the run is no longer repaired. Rolling those frames
+  moved the picture by a few pixels for the length of the run and filled the edge from a neighbour,
+  which could break a good picture. Real slips near the edge (the line jumps into the picture), runs
+  you ticked and runs the classifier judged are repaired as before. The report marks the runs left
+  to the crop; with *Auto crop* off nothing changes. In the test film 19 of 91 repaired runs (648
+  frames) are now left as they are, and the crop stays the same.
+- **Self-check of the repair**: before a run the classifier accepted is repaired, its frames are
+  rolled as the repair would roll them and judged again. A real slip looks normal afterwards; a
+  straight edge in the picture that was taken for a frame line (the top of a bus or car window, a
+  shadow) leaves a new seam in the middle of the picture. When the classifier is at least as sure of
+  a slip after the roll as before it, the run is not repaired (`--after-repair-p`, default 0.5; 1
+  turns the check off). The report shows the value in the *after* column. In the test film this
+  removed 2 wrong repairs and kept every real slip that was checked by eye.
 - The analysis cache has a new format: the first analysis of a video with 1.6.0 runs in full.
 
 ## What was new in 1.5.1
@@ -150,7 +173,8 @@ Requirements: Windows 10 or 11 (64-bit). A DirectX 12 GPU speeds up the classifi
    arrow keys step through the frames of the run, Page Up / Page Down move between runs. The *Repair*
    tick decides whether the run is repaired. Correct runs in the run editor when needed.
 3. Choose the picture settings (dust removal, colours); the preview shows their effect.
-   **3. Side-by-side clip** writes a 10-second comparison around the current frame.
+   **3. Side-by-side clip** writes a comparison around the current frame, 10 seconds long unless
+   *Side-by-side length* says otherwise; *Whole video* writes the entire film side by side.
 4. Press **2. Repair**. The results are written next to the video, or into the folder chosen under
    *Output folder* in the settings panel:
 
@@ -158,6 +182,7 @@ Requirements: Windows 10 or 11 (64-bit). A DirectX 12 GPU speeds up the classifi
    |---|---|
    | `video_repaired.mp4` | slips repaired, dust removed, colours restored |
    | `video_compare_MMmSSs.mp4` | side-by-side clips |
+   | `video_compare_full.mp4` | the whole video side by side, with its sound |
    | `video_repair_report.txt` | runs, confidence values and actions |
    | `video.s8edits.json` | your manual edits |
 
@@ -189,6 +214,7 @@ Super8Fixer.exe repair film.mp4 --output-dir D:\repaired
 Super8Fixer.exe repair film.mp4 --max-crop-top-share 0 --max-crop-bottom-share 0.02
 Super8Fixer.exe repair film.mp4 --stabilize --film-rate
 Super8Fixer.exe compare film.mp4 --at 10:56
+Super8Fixer.exe compare film.mp4 --all --stabilize
 ```
 
 `--max-crop-top-share` and `--max-crop-bottom-share` (0 to 0.2, default 0.1) limit the auto crop on

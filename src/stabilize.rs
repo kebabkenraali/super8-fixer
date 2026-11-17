@@ -46,6 +46,8 @@ const MAX_STEP: f32 = 0.08; // a larger step per frame is not believed (share of
 const AGREE: f32 = 1.5; // the two-frame measurement may differ this much from the two steps (px, + 10 % of the step)
 const WEAVE: f32 = 1.5; // smoothing that removes the frame-to-frame weave alone (film frames)
 const SLOW: f32 = 0.7; // share of the border the slow part of the correction may use
+const RATE: f32 = 0.15; // ...and how much of the border it may change per film frame
+const MIN_CONTRAST: f32 = 2.0; // band-passed contrast (gray levels) a frame needs to be measured: dark and flat pictures have less
 const MIN_STRETCH: usize = 5; // shorter reliably measured stretches are left as they are
 
 /// Radix-2 FFT of N points, and of an N x N plane.
@@ -170,6 +172,13 @@ pub fn shift(frame: &[u8], w: usize, h: usize, dx: f32, dy: f32) -> Vec<u8> {
     out
 }
 
+/// The next slow correction: towards `target`, but at most `rate` away from `prev`, and softly
+/// limited to `limit` (it approaches the limit gradually instead of stopping at it).
+fn limit_slow(prev: f32, target: f32, limit: f32, rate: f32) -> f32 {
+    let soft = if limit > 0.0 { limit * (target / limit).tanh() } else { 0.0 };
+    prev + (soft - prev).clamp(-rate, rate)
+}
+
 /// The stabilization stage of the rendering: film frames go in in order and come out `reach()`
 /// frames later, moved onto the smooth path.
 ///
@@ -191,6 +200,10 @@ pub struct Stabilizer {
     /// spectra of the latest frame and the one before it
     prev: Option<Spectrum>,
     prev2: Option<Spectrum>,
+    /// band-passed contrast of the latest frame
+    prev_contrast: f32,
+    /// the slow part of the latest correction (x, y)
+    slow: (f32, f32),
     /// the step into the latest frame as measured, reliable or not
     raw: (f32, f32),
     /// position of the picture in every frame so far (pixels), within its stretch
@@ -208,8 +221,8 @@ pub struct Stabilizer {
     limited: usize,
     moved: f64,
     /// per frame: measured step (x, y), height of the correlation peak, disagreement of the
-    /// two-frame measurement (px), reliable (1/0), applied correction (x, y)
-    pub trace: Vec<[f32; 7]>,
+    /// two-frame measurement (px), reliable (1/0), applied correction (x, y), contrast
+    pub trace: Vec<[f32; 8]>,
 }
 
 impl Stabilizer {
@@ -231,6 +244,8 @@ impl Stabilizer {
             weight,
             prev: None,
             prev2: None,
+            prev_contrast: 0.0,
+            slow: (0.0, 0.0),
             raw: (0.0, 0.0),
             path: Vec::new(),
             stretch: Vec::new(),
@@ -344,6 +359,13 @@ impl Stabilizer {
         (wrap(dx) * rw / N as f32, wrap(dy) * rh / N as f32, re[at] / self.weight_sum)
     }
 
+    /// Contrast of a frame in the measured band: the RMS of the band-passed picture in gray levels.
+    /// A dark or flat picture has too little for the measurement to mean anything.
+    fn contrast(&self, s: &Spectrum) -> f32 {
+        let e: f64 = s.0.iter().zip(&s.1).zip(&self.weight).map(|((r, i), w)| (*w as f64) * ((*r as f64).powi(2) + (*i as f64).powi(2))).sum();
+        (e.sqrt() / (N * N) as f64) as f32
+    }
+
     /// Whether the movement between two frames is a usable measurement.
     fn reliable(&self, dx: f32, dy: f32, peak: f32, off: f32) -> bool {
         let (_, _, rw, rh) = self.region();
@@ -391,6 +413,7 @@ impl Stabilizer {
         let (cx, cy) = if to - from + 1 < MIN_STRETCH || ends < 2 {
             // nothing reliable to steady the frame against
             self.left += 1;
+            self.slow = (0.0, 0.0);
             (0.0, 0.0)
         } else {
             // The weave (the fast part) is removed as it is. The slow part, camera shake, is
@@ -402,11 +425,14 @@ impl Stabilizer {
             let fade = x * x * (3.0 - 2.0 * x);
             let (sx, sy) = ((far.0 - near.0) * fade, (far.1 - near.1) * fade);
             self.limited += usize::from(sx.abs() > SLOW * bx || sy.abs() > SLOW * by);
-            (near.0 - p.0 + sx.clamp(-SLOW * bx, SLOW * bx), near.1 - p.1 + sy.clamp(-SLOW * by, SLOW * by))
+            // the slow part approaches its limit smoothly and changes only so fast: a violent shake
+            // is followed rather than fought, and the picture never slides when the limit is hit
+            self.slow = (limit_slow(self.slow.0, sx, SLOW * bx, RATE * bx), limit_slow(self.slow.1, sy, SLOW * by, RATE * by));
+            (near.0 - p.0 + self.slow.0, near.1 - p.1 + self.slow.1)
         };
         let (cx, cy) = (cx.clamp(-bx, bx), cy.clamp(-by, by));
         self.moved += (cx as f64).hypot(cy as f64);
-        self.trace[t][5..].copy_from_slice(&[cx, cy]);
+        self.trace[t][5..7].copy_from_slice(&[cx, cy]);
         let f = self.frames.pop_front().unwrap();
         self.emitted += 1;
         shift(&f, self.w, self.h, cx, cy)
@@ -415,7 +441,9 @@ impl Stabilizer {
     /// Adds the next film frame; returns the frames that are ready.
     pub fn push(&mut self, f: Vec<u8>) -> Vec<Vec<u8>> {
         let spec = self.spectrum(&f);
-        let mut row = [0f32; 7];
+        let contrast = self.contrast(&spec);
+        let mut row = [0f32; 8];
+        row[7] = contrast;
         let mut sure = false;
         if let Some(p) = &self.prev {
             let (dx, dy, peak) = self.correlate(&spec, p);
@@ -427,10 +455,10 @@ impl Stabilizer {
                 }
                 None => 0.0,
             };
-            sure = self.reliable(dx, dy, peak, off);
+            sure = self.reliable(dx, dy, peak, off) && contrast.min(self.prev_contrast) >= MIN_CONTRAST;
             self.raw = (dx, dy);
             self.unmeasured += usize::from(!sure);
-            row = [dx, dy, peak, off, f32::from(u8::from(sure)), 0.0, 0.0];
+            row = [dx, dy, peak, off, f32::from(u8::from(sure)), 0.0, 0.0, contrast];
         }
         self.trace.push(row);
         let (x, y) = self.path.last().copied().unwrap_or((0.0, 0.0));
@@ -443,6 +471,7 @@ impl Stabilizer {
             self.stretch.push(stretch + 1);
         }
         self.prev2 = self.prev.replace(spec);
+        self.prev_contrast = contrast;
         self.frames.push_back(f);
         let mut out = Vec::new();
         while self.emitted + self.reach() < self.path.len() {
@@ -560,6 +589,35 @@ mod tests {
             let (dx, dy) = m.measure(&p[1], &p[0]).expect("the same picture");
             assert!(dx.abs() < 1.0 && dy.abs() < 1.0, "left over ({dx:.2}, {dy:.2})");
         }
+    }
+
+    #[test]
+    fn the_slow_correction_is_limited_softly_and_changes_slowly() {
+        // small corrections pass nearly as they are
+        assert!((limit_slow(0.0, 2.0, 20.0, 5.0) - 2.0).abs() < 0.02);
+        // a large one approaches the limit without reaching it
+        let v = limit_slow(19.9, 100.0, 20.0, 5.0);
+        assert!(v > 19.9 && v < 20.0);
+        // and a sudden change is spread over several frames
+        assert_eq!(limit_slow(0.0, 15.0, 20.0, 3.0), 3.0);
+        assert_eq!(limit_slow(10.0, -15.0, 20.0, 3.0), 7.0);
+    }
+
+    #[test]
+    fn a_dark_flat_picture_is_not_measured() {
+        let mut s = Stabilizer::new(StabilizeSettings { on: true, smoothing: 4.0, border: 0.03 }, W, H);
+        // nearly black, with faint noise
+        let dark = |dx: i64| blocks(dx, 0, 6, 0).iter().map(|v| v / 90).collect::<Vec<u8>>();
+        for t in 0..12 {
+            s.push(dark(t % 3));
+        }
+        s.finish();
+        assert!(s.trace[1..].iter().all(|r| r[4] == 0.0 && r[7] < MIN_CONTRAST), "{:?}", s.trace[1]);
+        // every frame is left as it is
+        assert!(s.trace.iter().all(|r| r[5] == 0.0 && r[6] == 0.0));
+        // a normal picture has plenty
+        let c = s.contrast(&s.spectrum(&picture(0, 0)));
+        assert!(c > 3.0 * MIN_CONTRAST, "contrast {c}");
     }
 
     #[test]

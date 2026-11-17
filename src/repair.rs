@@ -72,6 +72,9 @@ pub struct RepairSettings {
     pub model_min_confidence: f32,
     /// confidence required for runs the classifier did not judge (e.g. near the edge)
     pub edge_confidence: f32,
+    /// a run is not repaired when its frames, rolled as the repair would roll them, still look
+    /// like a slip to the classifier at least this much
+    pub after_repair_p: f32,
 }
 
 impl Default for RepairSettings {
@@ -106,6 +109,7 @@ impl Default for RepairSettings {
             splice_min_confidence: 0.5,
             model_min_confidence: 0.12,
             edge_confidence: 0.55,
+            after_repair_p: 0.5,
         }
     }
 }
@@ -320,7 +324,6 @@ impl Analysis {
     /// like a frame line. A tracked edge in the picture (a horizon) does not set the cut. At most
     /// `max_top_share` / `max_bottom_share` of the height is cut from that side; 0 never cuts it.
     pub fn crop(&self, auto: bool, max_top_share: f64, max_bottom_share: f64) -> Crop {
-        const MARGIN: f64 = 0.02; // picture kept past the frame line, as a share of the height
         const LINE_CONF: f32 = 0.45; // a leftover run counts when the tracker is at least this sure
         const LINE_P: f32 = 0.25; // ...or the classifier still gives it this much
         let h = self.info.h;
@@ -335,7 +338,7 @@ impl Analysis {
             (((h as f64 * share) as usize).min(h.saturating_sub(48) / 2) / 2 * 2).max(2)
         };
         let (cap_top, cap_bottom) = (cap(max_top_share), cap(max_bottom_share));
-        let margin = ((h as f64 * MARGIN) as usize).max(8);
+        let margin = crop_margin(h);
         let mut rows: Vec<i64> = Vec::new();
         // the normal frame line at the edge of the picture (the ordinary frames)
         if !self.reference.is_empty() {
@@ -369,6 +372,46 @@ impl Analysis {
         }
         // even, and never past the cap
         Crop { top: (top.div_ceil(2) * 2).min(cap_top), bottom: (bottom.div_ceil(2) * 2).min(cap_bottom) }
+    }
+
+    /// Leaves runs near the edge to the auto crop. A frame line that slowly drifts a few rows past
+    /// the edge limit is not a slip: rolling those frames moves the picture by a few pixels for the
+    /// length of the run (a jump at both ends) and fills the edge from a neighbour, while the crop
+    /// hides the line anyway. Only runs the classifier did not judge, that the user did not touch,
+    /// whose frame line stays inside the crop that is cut in any case and moves at most EDGE_DRIFT
+    /// rows on the way in or out. Returns how many runs were left.
+    fn leave_to_crop(&mut self, a: &RepairSettings, force: &[(usize, usize)]) -> usize {
+        const EDGE_DRIFT: i32 = 8; // analysis rows: 1.5 % of the height
+        if !a.auto_crop {
+            return 0;
+        }
+        let c = self.crop(true, a.max_crop_top_share, a.max_crop_bottom_share);
+        let h = self.info.h;
+        let margin = crop_margin(h);
+        let mut left = 0;
+        for ri in 0..self.runs.len() {
+            let r = &self.runs[ri];
+            let untouched = !r.manual && self.edits[ri].is_default() && !analysis::overlaps(r.start, r.end, force);
+            // the crop counts the run only when it is long or sure enough (see `crop`)
+            let counted = r.confidence >= 0.45 && (r.end - r.start >= 2 || r.confidence >= 0.7);
+            if !r.repair || r.p.is_some() || r.splice.is_some() || !untouched || !counted {
+                continue;
+            }
+            let top = r.position < AH as i32 / 2;
+            let cut = if top { c.top } else { c.bottom };
+            let hidden = (r.start..r.end.min(self.path.len())).all(|k| {
+                let px = analysis::rows_to_px(self.path[k], h).clamp(0, h as i64) as usize;
+                let (side, dist) = if px < h / 2 { (true, px) } else { (false, h - px) };
+                side == top && dist + margin <= cut
+            });
+            if hidden && analysis::edge_step(&self.path, r) <= EDGE_DRIFT {
+                self.runs[ri].repair = false;
+                self.runs[ri].note = "left to the crop: the frame line only drifted past the edge and the crop hides it".into();
+                self.auto_repair[ri] = false;
+                left += 1;
+            }
+        }
+        left
     }
 
     /// True when frame `k` of run `ri` is actually rewritten (same rule as `jobs`).
@@ -453,6 +496,10 @@ impl Analysis {
             if let Some(rep) = e.repair {
                 self.runs[i].repair = rep;
                 self.runs[i].manual = rep != self.auto_repair[i];
+                if self.runs[i].manual {
+                    // the user's decision: the reason of the automatic one no longer applies
+                    self.runs[i].note.clear();
+                }
             }
             self.edits[i] = e;
             used += 1;
@@ -461,6 +508,36 @@ impl Analysis {
             crate::log(&format!("Applied the saved edits of {used} runs: {}", self.edit_file().display()));
         }
     }
+}
+
+/// The picture rolled down by `by` rows (the rows that leave at the bottom come in at the top).
+fn roll_rows(img: &[u8], row: usize, by: usize) -> Vec<u8> {
+    let n = img.len() / row.max(1);
+    if n == 0 {
+        return img.to_vec();
+    }
+    let by = by % n;
+    let mut out = Vec::with_capacity(img.len());
+    out.extend_from_slice(&img[(n - by) * row..]);
+    out.extend_from_slice(&img[..(n - by) * row]);
+    out
+}
+
+/// Replaces the top and bottom `e` rows with the nearest row inside.
+fn fill_edges(img: &mut [u8], row: usize, e: usize) {
+    let n = img.len() / row.max(1);
+    if e == 0 || 2 * e >= n {
+        return;
+    }
+    for y in 0..e {
+        img.copy_within(e * row..(e + 1) * row, y * row);
+        img.copy_within((n - e - 1) * row..(n - e) * row, (n - 1 - y) * row);
+    }
+}
+
+/// Picture kept past a frame line by the auto crop (rows).
+fn crop_margin(h: usize) -> usize {
+    ((h as f64 * 0.02) as usize).max(8)
 }
 
 pub fn stem(video: &str) -> PathBuf {
@@ -541,12 +618,18 @@ pub fn analyze(video: &str, a: &RepairSettings) -> Result<Analysis> {
     }
     crate::log("Tracking the frame line...");
     let path = analysis::track(&s);
+    if std::env::var_os("SUPER8FIXER_DUMP").is_some() {
+        let t: String = path.iter().zip(&s).map(|(p, f)| format!("{p},{:.3}\n", f[*p as usize])).collect();
+        let _ = std::fs::write(output_path(video, a.output_dir.as_deref(), "_path.csv"), format!("row,feature\n{t}"));
+    }
     let ranges = |x: &[String]| -> Result<Vec<(usize, usize)>> { x.iter().map(|r| parse_range(r, v.fps)).collect() };
     let (skip, force) = (ranges(&a.skip)?, ranges(&a.force)?);
     let none = HashMap::new();
     let preliminary = analysis::decide(&s, &path, a.threshold, &skip, &force, &none, a.model_threshold, a.model_min_confidence, a.edge_confidence);
     let mut model_p = HashMap::new();
     let mut frame_p: HashMap<usize, f32> = HashMap::new();
+    // the classifier, its frames and the frames sampled from every run: kept for the check after the decisions
+    let mut judge: Option<(Classifier, HashMap<usize, Vec<u8>>, HashMap<(usize, usize), Vec<usize>>)> = None;
     if a.use_model {
         if !model::model_path(model::MODEL_FILE).is_file() && !model::model_path(model::PERSONAL_FILE).is_file() {
             crate::log(&format!("(Classifier models\\{} not found: using the confidence value only)", model::MODEL_FILE));
@@ -554,7 +637,7 @@ pub fn analyze(video: &str, a: &RepairSettings) -> Result<Analysis> {
             let samples = analysis::model_samples(&path, &preliminary.runs);
             let mut need: BTreeSet<usize> = samples.iter().flat_map(|(_, v)| v.iter().copied()).collect();
             // every frame of a run whose frame line is inside the picture is also judged on its own
-            let zone = |p: i32| (analysis::MODEL_ZONE * AH as f64) as i32 <= p && p <= ((1.0 - analysis::MODEL_ZONE) * AH as f64) as i32;
+            let zone = |p: i32| (analysis::model_zone() * AH as f64) as i32 <= p && p <= ((1.0 - analysis::model_zone()) * AH as f64) as i32;
             let single: Vec<usize> = preliminary.runs.iter().flat_map(|r| (r.start..r.end).filter(|&k| zone(path[k]))).collect();
             need.extend(single.iter().copied());
             if !need.is_empty() {
@@ -567,15 +650,16 @@ pub fn analyze(video: &str, a: &RepairSettings) -> Result<Analysis> {
                         frame_p.insert(k, c.calibrate(p));
                     }
                 }
-                for (key, idx) in samples {
+                for (key, idx) in &samples {
                     let k: Vec<Vec<u8>> = idx.iter().filter_map(|i| frames.get(i).cloned()).collect();
                     if k.is_empty() {
                         continue;
                     }
                     let p = c.predict(&k)?;
                     let mean = p.iter().map(|&x| x as f64).sum::<f64>() as f32 / p.len() as f32;
-                    model_p.insert(key, c.calibrate(mean));
+                    model_p.insert(*key, c.calibrate(mean));
                 }
+                judge = Some((c, frames, samples.into_iter().collect()));
             }
         }
     }
@@ -627,6 +711,48 @@ pub fn analyze(video: &str, a: &RepairSettings) -> Result<Analysis> {
     if demoted > 0 {
         crate::log(&format!("{demoted} runs left unrepaired: the classifier judged most of their frames normal."));
     }
+    // Self-check: the frames of every run the classifier accepted are rolled as the repair would
+    // roll them and judged again. A real slip looks normal afterwards (its frame line goes to the
+    // edge); an edge in the picture taken for a frame line (a window, a shadow) leaves a new seam in
+    // the middle of the picture, and the classifier sees a slip at least as clearly as before.
+    if let Some((c, frames, samples)) = judge.as_mut() {
+        let mut undone = 0;
+        for (ri, r) in d.runs.iter_mut().enumerate() {
+            let Some(idx) = samples.get(&(r.start, r.end)) else { continue };
+            if !r.repair || r.p.is_none() || r.splice.is_some() || r.manual || analysis::overlaps(r.start, r.end, &force) {
+                continue;
+            }
+            let rolled: Vec<Vec<u8>> = idx
+                .iter()
+                .filter_map(|&k| {
+                    let s = (d.reference[ri] - path[k]).rem_euclid(AH as i32) as usize;
+                    frames.get(&k).map(|f| {
+                        // the frame line itself ends up at the edges, often split between them and
+                        // wider than the classifier knows as normal: those rows are left out
+                        let mut x = roll_rows(f, model::MW * 3, (s * model::MH + AH / 2) / AH);
+                        fill_edges(&mut x, model::MW * 3, model::MH * 6 / 100);
+                        x
+                    })
+                })
+                .collect();
+            if rolled.is_empty() {
+                continue;
+            }
+            let p = c.predict(&rolled)?;
+            let after = c.calibrate(p.iter().map(|&x| x as f64).sum::<f64>() as f32 / p.len() as f32);
+            r.p_after = Some(after);
+            // the repair must make the frames look more normal: when the classifier is at least as
+            // sure of a slip after the roll as before it, the tracked line is not the frame line
+            if after >= a.after_repair_p && r.p.is_some_and(|before| after >= before) {
+                r.repair = false;
+                r.note = format!("not repaired: rolled as the repair would, the picture still has a seam (p {after:.2}): an edge in the picture, not a frame line");
+                undone += 1;
+            }
+        }
+        if undone > 0 {
+            crate::log(&format!("{undone} runs left unrepaired: after the repair they would still show a seam, so the tracked line is an edge in the picture."));
+        }
+    }
     let auto_repair = d.runs.iter().map(|r| r.repair).collect();
     let edits = d.runs.iter().map(RunEdit::for_run).collect();
     let mut an =
@@ -660,6 +786,10 @@ pub fn analyze(video: &str, a: &RepairSettings) -> Result<Analysis> {
         }
     }
     an.load_edits();
+    let left = an.leave_to_crop(a, &force);
+    if left > 0 {
+        crate::log(&format!("{left} runs near the edge left to the auto crop: their frame line only drifted past the edge limit and the crop hides it."));
+    }
     if a.auto_crop {
         let c = an.crop(true, a.max_crop_top_share, a.max_crop_bottom_share);
         if c.is_off() {
@@ -828,8 +958,8 @@ fn process(
             crate::log(&s.summary());
             // development aid: SUPER8FIXER_DUMP=1 writes what the stabilizer measured and did
             if std::env::var_os("SUPER8FIXER_DUMP").is_some() {
-                let t: String = s.trace.iter().map(|r| format!("{:.3},{:.3},{:.4},{:.3},{},{:.3},{:.3}\n", r[0], r[1], r[2], r[3], r[4], r[5], r[6])).collect();
-                let _ = std::fs::write(output_path(&v.path, a.output_dir.as_deref(), "_stabilize.csv"), format!("step_x,step_y,peak,off,reliable,move_x,move_y\n{t}"));
+                let t: String = s.trace.iter().map(|r| format!("{:.3},{:.3},{:.4},{:.3},{},{:.3},{:.3},{:.2}\n", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7])).collect();
+                let _ = std::fs::write(output_path(&v.path, a.output_dir.as_deref(), "_stabilize.csv"), format!("step_x,step_y,peak,off,reliable,move_x,move_y,contrast\n{t}"));
             }
         }
     }
@@ -962,46 +1092,58 @@ pub fn output_filter(w: usize, h: usize, out_h: usize, side: usize, preserve: bo
     }
 }
 
-/// A side-by-side clip of `seconds` around frame `centre`: the original on the left, the result on
-/// the right. Written to `out_dir` as VIDEO_compare_MMmSSs.mp4 (or next to the video when None);
-/// returns the path.
-pub fn compare_clip(an: &Analysis, a: &RepairSettings, centre: usize, seconds: f64, out_dir: Option<&Path>) -> Result<String> {
+/// A side-by-side video: the original on the left, the result on the right. With `seconds` a clip
+/// of that length around frame `centre`, written as VIDEO_compare_MMmSSs.mp4; with None the whole
+/// video with its sound, written as VIDEO_compare_full.mp4. The file goes to `out_dir` (or next to
+/// the video when None); returns the path.
+pub fn compare_clip(an: &Analysis, a: &RepairSettings, centre: usize, seconds: Option<f64>, out_dir: Option<&Path>) -> Result<String> {
     let v = &an.info;
     let total = an.path.len().max(1);
-    let len = ((seconds * v.fps).round() as usize).clamp(1, total);
+    let len = seconds.map_or(total, |s| ((s * v.fps).round() as usize).clamp(1, total));
+    let whole = len == total;
     let start = centre.saturating_sub(len / 2).min(total - len);
     let secs = (centre as f64 / v.fps) as u64;
     let stem = stem(&v.path);
-    let suffix = format!("_compare_{:02}m{:02}s.mp4", secs / 60, secs % 60);
+    let suffix = if whole { "_compare_full.mp4".to_string() } else { format!("_compare_{:02}m{:02}s.mp4", secs / 60, secs % 60) };
     let out = match out_dir {
         Some(d) => d.join(format!("{}{suffix}", stem.file_name().unwrap_or_default().to_string_lossy())).to_string_lossy().into_owned(),
         None => with_suffix(&stem, &suffix),
     };
     let levels = if a.enhance.colour != Colour::Off { enhance::colour_levels(v, start, Some(len))? } else { vec![] };
-    let c = an.crop(a.auto_crop, a.max_crop_top_share, a.max_crop_bottom_share);
+    let mut c = an.crop(a.auto_crop, a.max_crop_top_share, a.max_crop_bottom_share);
+    // the stabilization border is cut from both halves, as from the repaired video: the halves
+    // stay the same size and the moving edges of the steadied picture do not show
+    let (side, rows) = if a.stabilize.on { a.stabilize.border_px(v.w, v.h) } else { (0, 0) };
+    c.top += rows;
+    c.bottom += rows;
     let h = an.out_h(c);
+    let hw = v.w - 2 * side;
     let mut sv = v.clone();
-    sv.w = v.w * 2;
+    sv.w = hw * 2;
     sv.h = h;
-    let mut w = Writer::new(&out, &sv, a.crf.max(18), "fast", None, a.rotate_compare.then_some("transpose=1"))?;
-    let row = v.w * 3;
+    // the whole video keeps its sound: the length is the same, so it stays in step
+    let audio = (whole && v.audio).then_some(v.path.as_str());
+    let mut w = Writer::new(&out, &sv, a.crf.max(18), "fast", audio, a.rotate_compare.then_some("transpose=1"))?;
+    let row = hw * 3;
     let scale = (h / 180).max(2) as u32;
     // the film frames shown in the video frames start..start+len; every one is written as many
     // times as the video shows it
     let film = an.film(a.cadence);
     let (first, last) = (film.of[start], film.of[start + len - 1]);
     let mut n = 0usize;
-    process(an, a, &film, first, Some(last + 1 - first), (levels, start), true, Some("Side-by-side clip"), |u, o, f| {
+    let name = if whole { "Side-by-side video" } else { "Side-by-side clip" };
+    process(an, a, &film, first, Some(last + 1 - first), (levels, start), true, Some(name), |u, o, f| {
         let left = cut(o, v.w, c.top, h);
         let right = cut(&f, v.w, c.top, h);
         let mut both = vec![0u8; sv.w * h * 3];
+        let (from, full) = (side * 3, v.w * 3);
         for y in 0..h {
-            both[y * 2 * row..y * 2 * row + row].copy_from_slice(&left[y * row..(y + 1) * row]);
-            both[y * 2 * row + row..(y + 1) * 2 * row].copy_from_slice(&right[y * row..(y + 1) * row]);
+            both[y * 2 * row..y * 2 * row + row].copy_from_slice(&left[y * full + from..y * full + from + row]);
+            both[y * 2 * row + row..(y + 1) * 2 * row].copy_from_slice(&right[y * full + from..y * full + from + row]);
         }
         let mut img = image::RgbImage::from_raw(sv.w as u32, h as u32, both).unwrap();
         crate::font::label(&mut img, 8 * scale, 8 * scale, "ORIGINAL", scale);
-        crate::font::label(&mut img, v.w as u32 + 8 * scale, 8 * scale, "REPAIRED", scale);
+        crate::font::label(&mut img, hw as u32 + 8 * scale, 8 * scale, "REPAIRED", scale);
         let copies = film.copies(u);
         for _ in copies.start.max(start)..copies.end.min(start + len) {
             w.write(img.as_raw())?;
@@ -1010,7 +1152,7 @@ pub fn compare_clip(an: &Analysis, a: &RepairSettings, centre: usize, seconds: f
         Ok(())
     })?;
     w.finish()?;
-    crate::log(&format!("Side-by-side clip: {out} ({n} frames)"));
+    crate::log(&format!("{name}: {out} ({n} frames)"));
     Ok(out)
 }
 
@@ -1116,11 +1258,88 @@ mod tests {
         assert_eq!(output_filter(1440, 1080, 1078, 28, true).as_deref(), Some("crop=1384:1078:28:0,scale=1440:1080:flags=lanczos,setsar=1"));
     }
 
+    fn run(start: usize, end: usize, position: i32, confidence: f32, repair: bool, p: Option<f32>) -> Run {
+        Run { start, end, confidence, position, repair, p, manual: false, splice: None, note: String::new(), p_after: None }
+    }
+
+    /// A 1000-row film: the frame line normally at row 18 (of 540) near the top; frames 10..20 are
+    /// an edge run at row `line` (rows `before` just in front of it), and frames 30..35 a deeper
+    /// leftover that makes the crop cut 100 rows (the 10 % limit) in any case.
+    fn edge_film(line: i32, before: i32) -> Analysis {
+        let mut an = analysis(1000);
+        an.path = (0..60).map(|k| match k {
+            0..10 => before,
+            10..20 => line,
+            30..35 => 50,
+            _ => 18,
+        }).collect();
+        an.runs = vec![run(10, 20, line, 0.8, true, None), run(30, 35, 50, 0.9, false, Some(0.1))];
+        an.reference = vec![9, 9];
+        an.auto_adjust = vec![0; 60];
+        an.edits = an.runs.iter().map(RunEdit::for_run).collect();
+        an.auto_repair = vec![true, false];
+        an.keep = vec![false; 60];
+        an
+    }
+
+    #[test]
+    fn rolling_moves_the_bottom_rows_to_the_top() {
+        let img: Vec<u8> = (0..12).collect(); // 4 rows of 3
+        assert_eq!(roll_rows(&img, 3, 1), vec![9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(roll_rows(&img, 3, 4), img);
+        assert_eq!(roll_rows(&img, 3, 0), img);
+        let mut x: Vec<u8> = (0..6).collect(); // 6 rows of 1
+        fill_edges(&mut x, 1, 2);
+        assert_eq!(x, vec![2, 2, 2, 3, 3, 3]);
+    }
+
+    #[test]
+    fn a_frame_line_that_drifts_past_the_edge_is_left_to_the_crop() {
+        let mut an = edge_film(22, 18);
+        assert_eq!(an.crop(true, 0.10, 0.10).top, 100);
+        assert_eq!(an.leave_to_crop(&RepairSettings::default(), &[]), 1);
+        assert!(!an.runs[0].repair && !an.auto_repair[0]);
+        assert!(an.runs[0].note.starts_with("left to the crop"));
+        // the crop does not grow: the line is inside the cut
+        assert_eq!(an.crop(true, 0.10, 0.10).top, 100);
+    }
+
+    #[test]
+    fn a_slip_near_the_edge_is_still_repaired() {
+        // the frame line jumps from the edge into the picture
+        let mut an = edge_film(22, 2);
+        an.path[20..30].iter_mut().for_each(|p| *p = 2);
+        assert_eq!(an.leave_to_crop(&RepairSettings::default(), &[]), 0);
+        assert!(an.runs[0].repair);
+    }
+
+    #[test]
+    fn edge_runs_are_repaired_when_the_crop_would_not_hide_them() {
+        let a = RepairSettings::default();
+        // the crop is off
+        let mut an = edge_film(22, 18);
+        assert_eq!(an.leave_to_crop(&RepairSettings { auto_crop: false, ..a.clone() }, &[]), 0);
+        // the cut is smaller than the line (no deeper leftover: the crop would only hide the gate line)
+        let mut an = edge_film(22, 18);
+        an.runs[1].confidence = 0.1;
+        an.runs[1].p = Some(0.0);
+        assert_eq!(an.leave_to_crop(&a, &[]), 0);
+        // the user ticked the run, or forced it, or the classifier judged it
+        let mut an = edge_film(22, 18);
+        an.runs[0].manual = true;
+        assert_eq!(an.leave_to_crop(&a, &[]), 0);
+        let mut an = edge_film(22, 18);
+        assert_eq!(an.leave_to_crop(&a, &[(12, 14)]), 0);
+        let mut an = edge_film(22, 18);
+        an.runs[0].p = Some(0.9);
+        assert_eq!(an.leave_to_crop(&a, &[]), 0);
+    }
+
     #[test]
     fn the_copies_of_a_film_frame_share_one_job() {
         let mut an = analysis(1000);
         an.path = vec![0, 0, 270, 270, 0, 0];
-        an.runs = vec![Run { start: 2, end: 4, confidence: 0.9, position: 270, repair: true, p: None, manual: false, splice: None, note: String::new() }];
+        an.runs = vec![Run { start: 2, end: 4, confidence: 0.9, position: 270, repair: true, p: None, manual: false, splice: None, note: String::new(), p_after: None }];
         an.reference = vec![0];
         an.auto_adjust = vec![0; 6];
         an.edits = vec![RunEdit { start: 2, end: 4, ..Default::default() }];

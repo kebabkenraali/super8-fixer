@@ -137,6 +137,8 @@ Repair:
   --demote-max-p 0.7     do not demote a run at or above this mean probability
   --splice-reject-p 0.05 reject a splice repair at or below this classifier score...
   --splice-min-confidence 0.5  ...unless heuristic confidence reaches this
+  --after-repair-p 0.5   do not repair a run whose frames, rolled as the repair would roll them,
+                         look like a slip at least this much and no less than before (1 = never undo)
   --roll-only            only roll the frames, do not rebuild them from neighbours
   --refine               experimental: automatic seam refinement against neighbouring frames
   Edits saved in the window (VIDEO.s8edits.json) are applied automatically.
@@ -162,6 +164,7 @@ Film frames:
 Compare:
   --at 05:10             centre of the clip (default: the middle of the first repaired run)
   --seconds 10           length of the clip
+  --all                  the whole video side by side, with its sound -> VIDEO_compare_full.mp4
   --rotate               turn the clip 90 degrees clockwise
 Common:
   -o FILE                output file (repair)
@@ -234,10 +237,12 @@ fn command_line(args: Vec<String>) -> Result<()> {
         splice_min_confidence: a.number("--splice-min-confidence", 0.5f32)?,
         model_min_confidence: a.number("--model-min-confidence", 0.12f32)?,
         edge_confidence: a.number("--edge-confidence", 0.55f32)?,
+        after_repair_p: a.number("--after-repair-p", 0.5f32)?,
     };
     let analyze_only = a.flag("--analyze-only");
     let at = a.value("--at");
     let seconds = a.number("--seconds", 10.0f64)?;
+    let all = a.flag("--all");
     if let Some(x) = a.0.iter().find(|x| x.starts_with("--")) {
         bail!("Unknown option {x}\n{HELP}");
     }
@@ -246,9 +251,10 @@ fn command_line(args: Vec<String>) -> Result<()> {
     if cmd == "compare" {
         let centre = match at {
             Some(t) => video::parse_range(&format!("{t}-{t}"), an.info.fps)?.0,
+            None if all => 0,
             None => an.runs.iter().find(|r| r.repair).map(|r| (r.start + r.end) / 2).ok_or_else(|| anyhow!("no repaired runs; give --at"))?,
         };
-        repair::compare_clip(&an, &rs, centre, seconds, output_dir.as_deref().map(std::path::Path::new))?;
+        repair::compare_clip(&an, &rs, centre, (!all).then_some(seconds), output_dir.as_deref().map(std::path::Path::new))?;
         return Ok(());
     }
     let img = repair::output_path(&video, output_dir.as_deref(), "_before_after.png");

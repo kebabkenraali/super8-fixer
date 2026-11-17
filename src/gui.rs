@@ -64,6 +64,9 @@ struct Settings {
     stabilize_smoothing: f32,
     #[serde(default = "default_border")]
     stabilize_border: f32,
+    /// length of the side-by-side clip in seconds; 0 = the whole video
+    #[serde(default = "default_compare_seconds")]
+    compare_seconds: f64,
 }
 
 impl Default for Settings {
@@ -95,6 +98,7 @@ impl Default for Settings {
             stabilize: r.stabilize.on,
             stabilize_smoothing: r.stabilize.smoothing,
             stabilize_border: r.stabilize.border,
+            compare_seconds: default_compare_seconds(),
         }
     }
 }
@@ -107,6 +111,16 @@ fn default_smoothing() -> f32 {
 }
 fn default_border() -> f32 {
     StabilizeSettings::default().border
+}
+fn default_compare_seconds() -> f64 {
+    10.0
+}
+
+/// The lengths offered for the side-by-side video: seconds (0 = the whole video) and label.
+const COMPARE_LENGTHS: [(f64, &str); 5] = [(10.0, "10 seconds"), (30.0, "30 seconds"), (60.0, "1 minute"), (300.0, "5 minutes"), (0.0, "Whole video")];
+
+fn compare_label(seconds: f64) -> &'static str {
+    COMPARE_LENGTHS.iter().find(|l| l.0 == seconds).map_or("10 seconds", |l| l.1)
 }
 fn default_max_share() -> f64 {
     0.10
@@ -434,10 +448,16 @@ impl App {
             }
         }
         let _ = an.save_edits();
-        crate::log(&format!("- Side-by-side clip at {}", timestamp(frame, an.info.fps)));
+        // a length that is not on the list (an edited settings file) counts as 10 seconds
+        let seconds = COMPARE_LENGTHS.iter().find(|l| l.0 == self.s.compare_seconds).map_or(10.0, |l| l.0);
+        let seconds = (seconds > 0.0).then_some(seconds);
+        match seconds {
+            Some(s) => crate::log(&format!("- Side-by-side clip of {s:.0} s at {}", timestamp(frame, an.info.fps))),
+            None => crate::log("- Side-by-side video of the whole film"),
+        }
         self.start_job(move || {
             let od = out_dir.as_deref();
-            Ok(JobResult::Done(repair::compare_clip(&an, &a, frame, 10.0, od)?))
+            Ok(JobResult::Done(repair::compare_clip(&an, &a, frame, seconds, od)?))
         });
     }
 
@@ -656,6 +676,16 @@ impl App {
         ui.checkbox(&mut self.s.gpu, "Use the GPU for the classifier (DirectML)");
         ui.checkbox(&mut self.s.preserve_aspect_ratio, "Preserve aspect ratio")
             .on_hover_text("After cropping the top and the bottom, cuts the sides in the same proportion and scales the picture back to the original size, so the output keeps the size and shape of the original and nothing is stretched. Off: the output is the cropped size.");
+        ui.horizontal(|ui| {
+            ui.label("Side-by-side length");
+            egui::ComboBox::from_id_salt("compare_length").selected_text(compare_label(self.s.compare_seconds)).show_ui(ui, |ui| {
+                for (seconds, label) in COMPARE_LENGTHS {
+                    ui.selectable_value(&mut self.s.compare_seconds, seconds, label);
+                }
+            })
+            .response
+            .on_hover_text("How much of the film 3. Side-by-side writes with the original on the left and the result on the right: a clip around the current frame, or the whole video with its sound (takes about as long as the repair, and the file is large).");
+        });
         ui.checkbox(&mut self.s.rotate_compare, "Rotate the side-by-side clip 90\u{b0}")
             .on_hover_text("Turns the side-by-side clip 90 degrees clockwise, for viewing on an upright screen.");
 
@@ -1119,8 +1149,8 @@ impl eframe::App for App {
                     self.repair();
                 }
                 if ui
-                    .add_enabled(!busy && self.analysis.is_some(), egui::Button::new("3. Side-by-side clip"))
-                    .on_hover_text("Writes a 10-second clip around the current frame next to the video: original on the left, result on the right")
+                    .add_enabled(!busy && self.analysis.is_some(), egui::Button::new(if self.s.compare_seconds == 0.0 { "3. Side-by-side video" } else { "3. Side-by-side clip" }))
+                    .on_hover_text("Original on the left, result on the right: a clip around the current frame, or the whole video. The length is chosen under Output (Side-by-side length).")
                     .clicked()
                 {
                     self.compare_clip();
@@ -1199,6 +1229,20 @@ mod tests {
         assert_eq!(r.max_crop_top_share, 0.0);
         assert_eq!(r.max_crop_bottom_share, 0.015);
         assert!(!r.rotate_compare);
+    }
+
+    #[test]
+    fn older_settings_get_the_new_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"max_crop_top_share":0.05}"#).unwrap();
+        let r = s.repair();
+        // film cadence on, the frame rate of the source, no stabilization, a 10-second clip
+        assert!(r.cadence && !r.film_rate && !r.stabilize.on);
+        assert_eq!(r.stabilize, StabilizeSettings::default());
+        assert_eq!(s.compare_seconds, 10.0);
+        assert_eq!(compare_label(s.compare_seconds), "10 seconds");
+        assert_eq!(compare_label(0.0), "Whole video");
+        // a length that is not on the list shows as the default
+        assert_eq!(compare_label(17.0), "10 seconds");
     }
 }
 

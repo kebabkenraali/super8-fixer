@@ -14,6 +14,12 @@ pub const EDGE: i32 = 20; // a frame line this close to the edge = normal frame
 const MERGE_GAP: usize = 3; // a normal gap this short between two runs belongs to the run
 pub const MODEL_ZONE: f64 = 0.05; // the classifier decides runs whose frame line is at 5-95 % height
 
+/// The zone the classifier decides in; SUPER8FIXER_MODEL_ZONE (development aid) overrides it.
+pub fn model_zone() -> f64 {
+    static Z: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *Z.get_or_init(|| std::env::var("SUPER8FIXER_MODEL_ZONE").ok().and_then(|v| v.parse().ok()).filter(|v: &f64| (0.0..0.5).contains(v)).unwrap_or(MODEL_ZONE))
+}
+
 /// Mean over the window [y-r, y+r] per column, edges replicated.
 fn box_mean(a: &[f32], h: usize, w: usize, r: usize) -> Vec<f32> {
     let mut c = vec![0f64; (h + 2 * r + 2) * w];
@@ -335,6 +341,9 @@ pub struct Run {
     pub splice: Option<usize>,
     /// short reason for the decision (reporting / debugging)
     pub note: String,
+    /// classifier probability of the frames rolled as the repair would roll them (a real slip
+    /// looks normal afterwards); None when not checked
+    pub p_after: Option<f32>,
 }
 
 impl Run {
@@ -443,7 +452,7 @@ pub fn decide(
             note = "forced".into();
         }
         let position = median(&mut path[a..b].iter().map(|&v| v as f64).collect::<Vec<_>>()) as i32;
-        runs.push(Run { start: a, end: b, confidence: cf, position, repair, p, manual, splice: None, note });
+        runs.push(Run { start: a, end: b, confidence: cf, position, repair, p, manual, splice: None, note, p_after: None });
         reference.push(refv.rem_euclid(h));
     }
     Decision { runs, reference }
@@ -456,7 +465,7 @@ pub fn model_samples(path: &[i32], runs: &[Run]) -> Vec<((usize, usize), Vec<usi
     let mut out = Vec::new();
     for r in runs {
         let pos = r.position as f64;
-        if !(MODEL_ZONE * h <= pos && pos <= (1.0 - MODEL_ZONE) * h) {
+        if !(model_zone() * h <= pos && pos <= (1.0 - model_zone()) * h) {
             continue;
         }
         let inside: Vec<usize> = (r.start..r.end).filter(|&t| EDGE < path[t] && path[t] < AH as i32 - EDGE).collect();
@@ -475,6 +484,24 @@ pub fn model_samples(path: &[i32], runs: &[Run]) -> Vec<((usize, usize), Vec<usi
     out
 }
 
+/// How far the frame line of run `r` moves on the way into or out of the run (rows, the smaller of
+/// the two): a slip jumps, a frame line that only drifts past the edge limit moves a few rows.
+/// i32::MAX when there are no frames around the run.
+pub fn edge_step(path: &[i32], r: &Run) -> i32 {
+    const AROUND: usize = 10;
+    let signed = |p: &i32| if *p > AH as i32 / 2 { p - AH as i32 } else { *p };
+    let median = |v: &[i32]| -> Option<i32> {
+        let mut v: Vec<i32> = v.iter().map(signed).collect();
+        v.sort_unstable();
+        v.get(v.len() / 2).copied()
+    };
+    let end = r.end.min(path.len());
+    let Some(inside) = median(&path[r.start.min(end)..end]) else { return i32::MAX };
+    let before = median(&path[r.start.saturating_sub(AROUND)..r.start.min(end)]);
+    let after = median(&path[end..(end + AROUND).min(path.len())]);
+    [before, after].into_iter().flatten().map(|o| (o - inside).abs()).min().unwrap_or(i32::MAX)
+}
+
 /// Analysis rows -> video rows.
 pub fn rows_to_px(v: i32, h: usize) -> i64 {
     (v as f64 * h as f64 / AH as f64).round_ties_even() as i64
@@ -482,19 +509,24 @@ pub fn rows_to_px(v: i32, h: usize) -> i64 {
 
 pub fn report(path: &Path, runs: &[Run], fps: f64) -> Result<()> {
     use crate::video::timestamp;
-    let mut t = String::from("start     end       frames  confidence  model  frame line (%)  action\n");
+    let mut t = String::from("start     end       frames  confidence  model  after  frame line (%)  action\n");
     for r in runs {
         let mp = match r.p {
             Some(p) => format!("{p:5.2}"),
             None => "    -".into(),
         };
+        let pa = match r.p_after {
+            Some(p) => format!("{p:5.2}"),
+            None => "    -".into(),
+        };
         t += &format!(
-            "{}  {}  {:6}  {:10.2}  {}  {:14.0}  {}\n",
+            "{}  {}  {:6}  {:10.2}  {}  {}  {:14.0}  {}\n",
             timestamp(r.start, fps),
             timestamp(r.end, fps),
             r.end - r.start,
             r.confidence,
             mp,
+            pa,
             100.0 * r.position as f64 / AH as f64,
             r.action()
         );
