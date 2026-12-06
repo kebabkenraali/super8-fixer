@@ -101,3 +101,33 @@ Notes:
   by `finetune_from_edits.py`.
 - For best results, combine: public-domain emulated data (general) + a few `myfilm_like` emulated
   runs (problem-specific) + public slip-free negatives.
+
+## Evaluating and comparing models
+
+`evaluate_models.py` judges classifiers on held-out emulated videos and writes TP/FP/FN, precision,
+recall and F1 per video and model to JSON:
+
+```
+python evaluate_models.py out.json ..\models\slip_classifier.pt slip_classifier_ft.pt
+```
+
+`valitse_malli.py out.json MODEL...` prints the model with the best mean F1. `regression_check.py`
+runs the app's analyze-only with the old and a candidate model on a public video (the candidate is
+installed temporarily and everything is restored):
+
+```
+python regression_check.py regression.json ..\models\candidate.onnx
+```
+
+## The automatic 10-hour run
+
+`koulutus_10h.ps1` chains emulation, two fine-tunes, evaluation, model selection, ONNX export, the
+Rust tests, regression and the final report, skipping finished steps on a restart. It is
+privacy-safe: it reads only the text repair report of a film (never its frames) and draws the slips
+onto public footage:
+
+```
+powershell -ExecutionPolicy Bypass -File koulutus_10h.ps1 -Report D:\films\myfilm_repair_report.txt
+```
+
+`kirjoita_raportti.py` composes the final report from the phase outputs.

@@ -18,7 +18,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import slip_model as SM  # noqa: E402
-from common import find_ffmpeg, video_info  # noqa: E402
+from common import find_ffmpeg, seconds, video_info  # noqa: E402
 
 EDGE_PX = 30          # a slip counts as real when the frame line is at least this far from the edges (1080 picture)
 
@@ -42,6 +42,11 @@ def main():
     ap.add_argument("--negatives", nargs="*", default=[],
                     help="original slip-free film transfers: their frames are used as negatives as they are")
     ap.add_argument("--negatives-per-video", type=int, default=400)
+    ap.add_argument("--hard-negatives", nargs="*", default=[],
+                    help="slip-free PUBLIC film transfers analysed with Super8Fixer.exe (--analyze-only --no-model): "
+                         "the runs of their <video>_repair_report.txt whose line is inside the picture are edges in the "
+                         "picture (horizons, windows, shadows) and are used as negatives")
+    ap.add_argument("--hard-weight", type=int, default=3, help="how many times every hard negative frame is added")
     ap.add_argument("--start-from", help="continue training from this PyTorch state dict (.pt)")
     ap.add_argument("--lr", type=float, default=0.002, help="learning rate (use a small value like 3e-4 for fine-tuning)")
     ap.add_argument("--step-share", type=float, default=0.25, help="share of negatives that get a brightness step without a frame line")
@@ -70,6 +75,30 @@ def main():
         frames = SM.read_frames(ff, v, idx)
         raw += [f for f in frames.values() if f.std() > 8]
         print(f"{os.path.basename(v)}: {len(frames)} original frames as negatives")
+    hard = []
+    for v in a.hard_negatives:
+        rep = os.path.splitext(v)[0] + "_repair_report.txt"
+        if not os.path.exists(rep):
+            sys.exit(f"Repair report not found: {rep}")
+        _, _, fps, _, _ = video_info(ff, v)
+        idx = []
+        with open(rep, encoding="utf-8") as f:
+            rows = f.read().splitlines()
+        has_after = bool(rows) and "after" in rows[0].lower()
+        for row in rows[1:]:
+            o = row.split()
+            if len(o) < (8 if has_after else 7) or not o[0][0].isdigit():
+                continue
+            # columns: start end frames confidence model [after] line% action
+            start, end, line = seconds(o[0]), seconds(o[1]), float(o[6] if has_after else o[5])
+            if 5 <= line <= 95 and int(o[2]) >= 2:
+                a0, b0 = int(round(start * fps)), int(round(end * fps))
+                idx += np.linspace(a0, b0 - 1, min(b0 - a0, 12)).round().astype(int).tolist()
+        frames = SM.read_frames(ff, v, idx) if idx else {}
+        got = [f for f in frames.values() if f.std() > 8]
+        hard += got * a.hard_weight
+        print(f"{os.path.basename(v)}: {len(got)} edge frames as hard negatives")
+    raw += hard
     negatives = np.stack(raw) if raw else np.zeros((0, SM.MH, SM.MW, 3), np.uint8)
     slips_arr = np.stack(slips) if slips else None
     SM.train(np.stack(normals), negatives, np.array(lines), a.steps, a.out,

@@ -133,7 +133,7 @@ pub fn refine(v: &VideoInfo, runs: &[(usize, usize, Vec<usize>)]) -> Result<Vec<
     for (i, (a, b, shifts)) in runs.iter().enumerate() {
         crate::check_stop()?;
         let start = a.saturating_sub(1);
-        let mut r = Reader::new(&v.path, Some(&filter), "gray", SW * sh, Some(start as f64 / v.fps), Some(b + 1 - start))?;
+        let mut r = Reader::new(v, Some(&filter), "gray", SW * sh, crate::video::seek_time(start, v.fps), Some(b + 1 - start))?;
         let mut frames = Vec::with_capacity(b + 1 - start);
         while let Some(f) = r.next_frame() {
             frames.push(Small { g: f.iter().map(|&x| x as f32).collect(), w: SW, h: sh });

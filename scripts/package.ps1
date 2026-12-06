@@ -39,7 +39,7 @@ if (Test-Path $zip) { Remove-Item $zip }
 $stage = Join-Path ([System.IO.Path]::GetTempPath()) ("s8pkg-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force "$stage\Super8Fixer" | Out-Null
 Get-ChildItem $out -Exclude "ffmpeg", "super8fixer_settings.json", "*_personal.onnx" | Copy-Item -Destination "$stage\Super8Fixer" -Recurse -Force
-Get-ChildItem "$stage\Super8Fixer\models" -Filter "*_personal.onnx" -ErrorAction SilentlyContinue | Remove-Item
+Get-ChildItem "$stage\Super8Fixer\models" -Include "*_personal.onnx", "*_personal.json", "*_kf_v2.onnx", "*_kf_v2.json", "*_v1_backup.onnx", "*_v1_backup.json" -ErrorAction SilentlyContinue | Remove-Item
 Compress-Archive -Path "$stage\Super8Fixer" -DestinationPath $zip
 Remove-Item $stage -Recurse -Force
 Write-Host "Folder: $out"
