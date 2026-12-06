@@ -11,7 +11,7 @@ use crate::video::{Reader, VideoInfo};
 pub const AH: usize = 540; // analysis height (rows)
 pub const AW: usize = 64; // analysis width
 pub const EDGE: i32 = 20; // a frame line this close to the edge = normal frame
-const MERGE_GAP: usize = 3; // a normal gap this short between two runs belongs to the run
+const MERGE_GAP: usize = 8; // a normal gap this short between two runs belongs to the run: in a rolling slip the frame line passes the edge for some frames, and a run cut short at the first edge touch leaves part of the slip unrepaired
 pub const MODEL_ZONE: f64 = 0.05; // the classifier decides runs whose frame line is at 5-95 % height
 
 /// The zone the classifier decides in; SUPER8FIXER_MODEL_ZONE (development aid) overrides it.
@@ -130,14 +130,14 @@ pub struct Measured {
 /// <video>.s8analysis.bin.
 pub fn analyze(v: &VideoInfo) -> Result<Measured> {
     let cache = Path::new(&v.path).with_extension("s8analysis.bin");
-    if let Some(s) = read_cache(&cache, &v.path) {
+    if let Some(s) = read_cache(&cache, v) {
         crate::log(&format!("Using the earlier analysis: {}", cache.display()));
         return Ok(s);
     }
     // Gray is computed here from the Y plane of the scaled picture: ffmpeg's own gray conversion
     // differs between versions (rounding and dither), the Y plane does not.
     let filter = format!("scale={AW}:{AH}:flags=area");
-    let mut r = Reader::new(&v.path, Some(&filter), "yuv420p", AW * AH * 3 / 2, None, None)?;
+    let mut r = Reader::new(v, Some(&filter), "yuv420p", AW * AH * 3 / 2, None, None)?;
     let range: Vec<u8> = (0..256)
         .map(|y| if v.full_range { y as u8 } else { ((y as f64 - 16.0) * 255.0 / 219.0).round().clamp(0.0, 255.0) as u8 })
         .collect();
@@ -171,19 +171,29 @@ pub fn analyze(v: &VideoInfo) -> Result<Measured> {
         }
     }
     let m = Measured { rows: s, hist, diff };
-    let _ = write_cache(&cache, &m);
+    let _ = write_cache(&cache, &m, v.bars);
     Ok(m)
 }
 
-fn read_cache(p: &Path, video: &str) -> Option<Measured> {
+/// The bars a cache was made with: (x, width), or (0, 0) for the whole frame.
+fn bars_key(bars: Option<(usize, usize)>) -> [u32; 2] {
+    bars.map_or([0, 0], |(x, w)| [x as u32, w as u32])
+}
+
+fn read_cache(p: &Path, v: &VideoInfo) -> Option<Measured> {
     let cm = std::fs::metadata(p).ok()?.modified().ok()?;
-    if cm <= std::fs::metadata(video).ok()?.modified().ok()? {
+    if cm <= std::fs::metadata(&v.path).ok()?.modified().ok()? {
         return None;
     }
     let b = std::fs::read(p).ok()?;
-    if b.len() < 8 || &b[..4] != b"S8A3" {
+    if b.len() < 16 || &b[..4] != b"S8A4" {
         return None;
     }
+    let key = bars_key(v.bars);
+    if u32::from_le_bytes(b[8..12].try_into().ok()?) != key[0] || u32::from_le_bytes(b[12..16].try_into().ok()?) != key[1] {
+        return None;
+    }
+    let b = [&b[..8], &b[16..]].concat();
     let n = u32::from_le_bytes(b[4..8].try_into().ok()?) as usize;
     if b.len() != 8 + n * (AH + HB + 1) * 4 {
         return None;
@@ -204,10 +214,13 @@ fn read_cache(p: &Path, video: &str) -> Option<Measured> {
     Some(Measured { rows, hist, diff })
 }
 
-fn write_cache(p: &Path, m: &Measured) -> Result<()> {
-    let mut b = Vec::with_capacity(8 + m.rows.len() * (AH + HB + 1) * 4);
-    b.extend_from_slice(b"S8A3");
+fn write_cache(p: &Path, m: &Measured, bars: Option<(usize, usize)>) -> Result<()> {
+    let mut b = Vec::with_capacity(16 + m.rows.len() * (AH + HB + 1) * 4);
+    b.extend_from_slice(b"S8A4");
     b.extend_from_slice(&(m.rows.len() as u32).to_le_bytes());
+    for k in bars_key(bars) {
+        b.extend_from_slice(&k.to_le_bytes());
+    }
     for v in m.rows.iter().flatten().chain(m.hist.iter().flatten()).chain(m.diff.iter()) {
         b.extend_from_slice(&v.to_le_bytes());
     }

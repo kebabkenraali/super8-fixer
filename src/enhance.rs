@@ -8,6 +8,19 @@
 //! Colour restoration stretches every colour channel between its darkest and brightest values,
 //! which removes the colour cast of faded film (typically red or magenta) and restores contrast.
 //! The levels are measured per frame and smoothed over each scene, so that the picture does not flicker.
+//!
+//! Faded film often has a cast that changes with brightness (red shadows, green highlights): the
+//! dye layers fade differently. *Restore faded* corrects every channel with a tone curve: the
+//! brightness distribution of each channel is moved towards the common one at nine points from the
+//! shadows to the highlights, which neutralises such a cast as well.
+//!
+//! Faded film can flicker: the exposure drifts from frame to frame even when nothing moves. The
+//! deflicker stage measures the median brightness of every frame, smooths it over each scene, and
+//! shifts each frame towards that trend in steps of a few grey levels at most. Slow changes such as
+//! fades survive; the fast frame-to-frame jumps are removed.
+//!
+//! Debanding smooths long flat runs that end in a single-level step (false contours on skies, walls,
+//! skin) into gentle gradients, without touching grain or sharp edges.
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -20,22 +33,28 @@ use crate::video::{Reader, VideoInfo, seek_time};
 pub enum Colour {
     Off,
     /// cast removal and contrast, close to the original look
-    #[default]
     Natural,
     /// stronger contrast and saturation
     Vivid,
+    /// per-channel tone curves: also removes a cast that changes with brightness (faded dyes)
+    #[default]
+    Restore,
 }
 
 impl Colour {
-    pub const ALL: [Colour; 3] = [Colour::Off, Colour::Natural, Colour::Vivid];
+    pub const ALL: [Colour; 4] = [Colour::Off, Colour::Natural, Colour::Vivid, Colour::Restore];
     pub fn label(self) -> &'static str {
         match self {
             Colour::Off => "Off",
             Colour::Natural => "Natural",
             Colour::Vivid => "Vivid",
+            Colour::Restore => "Restore faded",
         }
     }
     pub fn parse(s: &str) -> Option<Colour> {
+        if s.eq_ignore_ascii_case("restore") {
+            return Some(Colour::Restore);
+        }
         Colour::ALL.into_iter().find(|c| c.label().eq_ignore_ascii_case(s))
     }
 }
@@ -46,17 +65,32 @@ pub struct EnhanceSettings {
     /// dust sensitivity, 0.5 (only clear spots) .. 2.0 (also faint ones)
     pub dust_strength: f32,
     pub colour: Colour,
+    /// temporal noise reduction
+    pub denoise: bool,
+    /// how strongly, 0.5 (gentle) .. 2.0 (strong)
+    pub denoise_strength: f32,
+    /// exposure flicker correction: shift every frame towards the trend of its brightness
+    pub deflicker: bool,
+    /// how strongly, 0.5 (gentle) .. 2.0 (strong)
+    pub deflicker_strength: f32,
+    /// remove banding: long flat runs that end in a single-level step
+    pub deband: bool,
 }
 
 impl Default for EnhanceSettings {
     fn default() -> Self {
-        EnhanceSettings { dust: true, dust_strength: 1.0, colour: Colour::Natural }
+        EnhanceSettings { dust: true, dust_strength: 1.0, colour: Colour::default(), denoise: false, denoise_strength: 1.0, deflicker: false, deflicker_strength: 1.0, deband: false }
     }
 }
 
 impl EnhanceSettings {
     pub fn active(&self) -> bool {
-        self.dust || self.colour != Colour::Off
+        self.dust || self.denoise || self.colour != Colour::Off || self.deflicker || self.deband
+    }
+
+    /// The neighbouring frames are needed (dust removal, noise reduction).
+    fn needs_neighbours(&self) -> bool {
+        self.dust || self.denoise
     }
 }
 
@@ -69,21 +103,56 @@ const SH: usize = 120;
 const SCENE_CUT: f64 = 0.35; // colour-histogram difference that starts a new scene
 const LEVEL_SMOOTHING: f64 = 12.0; // frames
 
-/// Colour levels of one frame: per channel the 0.5 % and 99.5 % points.
-#[derive(Clone, Copy, Debug, Default)]
+/// Points of the brightness distribution of a channel used by the tone curves (shares).
+const QP: [f64; 9] = [0.005, 0.03, 0.10, 0.25, 0.50, 0.75, 0.90, 0.97, 0.995];
+/// How far *Restore faded* moves every channel towards the common distribution.
+/// 0.6 shifted a strongly saturated red sweater about 6 degrees toward pink (blue +22 levels);
+/// 0.4 keeps most of the cast correction while limiting that shift to about 3-4 degrees.
+const RESTORE: f32 = 0.4;
+/// ...at most this many levels...
+const MAX_MOVE: f32 = 30.0;
+/// ...and fully only above this level (the deep shadows stay as they are).
+const SHADOW: f32 = 48.0;
+
+/// Deflicker: smooth the frame median luma over this many frames (sigma).
+const FLICKER_SMOOTHING: f64 = 14.0;
+/// Deflicker: do not correct frames darker than this median luma.
+const FLICKER_MIN: f32 = 12.0;
+/// Deflicker: gain will be clamped to this range even before strength scaling.
+const FLICKER_GAIN_CLAMP: (f32, f32) = (0.75, 1.33);
+
+/// Debanding: max flat-range in a 5x5 neighbourhood (gray levels) that is smoothed.
+const DEBAND_RANGE: f32 = 3.0;
+/// Debanding: neighbourhood radius for min/max and mean.
+const DEBAND_RADIUS: usize = 2;
+
+/// Colour levels of one frame: per channel the 0.5 % and 99.5 % points, and the points QP.
+#[derive(Clone, Copy, Debug)]
 pub struct Levels {
     lo: [f32; 3],
     hi: [f32; 3],
+    q: [[f32; 9]; 3],
+    /// exposure gain of the frame (deflicker), 1 = no change
+    pub gain: f32,
 }
 
-fn measure_levels(rgb: &[u8]) -> (Levels, [f64; 48]) {
+impl Default for Levels {
+    fn default() -> Self {
+        Levels { lo: [0.0; 3], hi: [0.0; 3], q: [[0.0; 9]; 3], gain: 1.0 }
+    }
+}
+
+fn measure_levels(rgb: &[u8]) -> (Levels, [f64; 48], f32) {
     let mut hist = [[0u32; 256]; 3];
+    let mut luma = [0u32; 256];
+    let n = (rgb.len() / 3) as u32;
     for p in rgb.chunks_exact(3) {
         for c in 0..3 {
             hist[c][p[c] as usize] += 1;
         }
+        let l = (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32).round() as usize;
+        luma[l.clamp(0, 255)] += 1;
     }
-    let n = (rgb.len() / 3) as u32;
     let point = |h: &[u32; 256], q: f64| -> f32 {
         let target = (q * n as f64) as u32;
         let mut acc = 0;
@@ -98,27 +167,43 @@ fn measure_levels(rgb: &[u8]) -> (Levels, [f64; 48]) {
     let mut l = Levels::default();
     let mut coarse = [0f64; 48];
     for c in 0..3 {
-        l.lo[c] = point(&hist[c], 0.005);
-        l.hi[c] = point(&hist[c], 0.995);
+        for (k, &share) in QP.iter().enumerate() {
+            l.q[c][k] = point(&hist[c], share);
+        }
+        l.lo[c] = l.q[c][0];
+        l.hi[c] = l.q[c][8];
         for (v, &k) in hist[c].iter().enumerate() {
             coarse[c * 16 + v / 16] += k as f64 / n as f64;
         }
     }
-    (l, coarse)
+    // median luma for deflicker
+    let target = n / 2;
+    let mut acc = 0u32;
+    let mut median = 128f32;
+    for (v, &k) in luma.iter().enumerate() {
+        acc += k;
+        if acc > target {
+            median = v as f32;
+            break;
+        }
+    }
+    (l, coarse, median)
 }
 
 /// Colour levels for frames start..start+count (to the end when None), smoothed within scenes.
 pub fn colour_levels(v: &VideoInfo, start: usize, count: Option<usize>) -> Result<Vec<Levels>> {
     let filter = format!("scale={SW}:{SH}:flags=area");
-    let mut r = Reader::new(&v.path, Some(&filter), "rgb24", SW * SH * 3, seek_time(start, v.fps), count)?;
+    let mut r = Reader::new(v, Some(&filter), "rgb24", SW * SH * 3, seek_time(start, v.fps), count)?;
     let mut raw = Vec::with_capacity(v.n + 16);
     let mut cut = Vec::with_capacity(v.n + 16);
+    let mut medians = Vec::with_capacity(v.n + 16);
     let mut prev: Option<[f64; 48]> = None;
     while let Some(b) = r.next_frame() {
-        let (l, h) = measure_levels(&b);
+        let (l, h, median) = measure_levels(&b);
         let d = prev.map(|p| p.iter().zip(h.iter()).map(|(a, b)| (a - b).abs()).sum::<f64>() / 6.0).unwrap_or(1.0);
         cut.push(d > SCENE_CUT);
         raw.push(l);
+        medians.push(median);
         prev = Some(h);
         if raw.len() % 500 == 0 {
             crate::check_stop()?;
@@ -126,7 +211,12 @@ pub fn colour_levels(v: &VideoInfo, start: usize, count: Option<usize>) -> Resul
             crate::progress(&format!("Measuring colours: {} / {total} frames", raw.len()), raw.len(), total.max(raw.len()));
         }
     }
-    Ok(smooth_levels(&raw, &cut))
+    let gains = flicker_gains(&medians, &cut);
+    let mut out = smooth_levels(&raw, &cut);
+    for (l, g) in out.iter_mut().zip(gains) {
+        l.gain = g;
+    }
+    Ok(out)
 }
 
 /// Gaussian smoothing of the levels inside each scene.
@@ -140,25 +230,185 @@ fn smooth_levels(raw: &[Levels], cut: &[bool]) -> Vec<Levels> {
     for w in starts.windows(2) {
         let (a, b) = (w[0], w[1]);
         for t in a..b {
-            let (mut lo, mut hi, mut ws) = ([0f64; 3], [0f64; 3], 0f64);
+            let (mut lo, mut hi, mut q, mut ws) = ([0f64; 3], [0f64; 3], [[0f64; 9]; 3], 0f64);
             for (j, kv) in k.iter().enumerate() {
-                let q = t as i64 + j as i64 - r;
-                if q < a as i64 || q >= b as i64 {
+                let at = t as i64 + j as i64 - r;
+                if at < a as i64 || at >= b as i64 {
                     continue;
                 }
+                let l = &raw[at as usize];
                 for c in 0..3 {
-                    lo[c] += kv * raw[q as usize].lo[c] as f64;
-                    hi[c] += kv * raw[q as usize].hi[c] as f64;
+                    lo[c] += kv * l.lo[c] as f64;
+                    hi[c] += kv * l.hi[c] as f64;
+                    for (s, v) in q[c].iter_mut().zip(&l.q[c]) {
+                        *s += kv * *v as f64;
+                    }
                 }
                 ws += kv;
             }
             for c in 0..3 {
                 out[t].lo[c] = (lo[c] / ws) as f32;
                 out[t].hi[c] = (hi[c] / ws) as f32;
+                for k in 0..9 {
+                    out[t].q[c][k] = (q[c][k] / ws) as f32;
+                }
             }
         }
     }
     out
+}
+
+/// Gain per frame that brings its median luma towards the smoothed trend of its scene.
+/// Slow changes (fades, pans across uneven lighting) stay in the trend and are kept; the fast
+/// frame-to-frame jumps are removed. Returns 1.0 for frames too dark to judge.
+pub fn flicker_gains(med: &[f32], cut: &[bool]) -> Vec<f32> {
+    let n = med.len();
+    let mut out = vec![1.0f32; n];
+    if n == 0 {
+        return out;
+    }
+    let r = (3.0 * FLICKER_SMOOTHING) as i64;
+    let k: Vec<f64> = (-r..=r).map(|i| (-0.5 * (i as f64 / FLICKER_SMOOTHING).powi(2)).exp()).collect();
+    let mut starts: Vec<usize> = (0..n).filter(|&t| t == 0 || cut[t]).collect();
+    starts.push(n);
+    for w in starts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        for t in a..b {
+            let m = med[t];
+            if m < FLICKER_MIN {
+                continue;
+            }
+            let (mut s, mut ws) = (0f64, 0f64);
+            for (j, kv) in k.iter().enumerate() {
+                let at = t as i64 + j as i64 - r;
+                if at < a as i64 || at >= b as i64 {
+                    continue;
+                }
+                s += kv * med[at as usize] as f64;
+                ws += kv;
+            }
+            let trend = (s / ws) as f32;
+            if trend < FLICKER_MIN {
+                continue;
+            }
+            out[t] = (trend / m).clamp(FLICKER_GAIN_CLAMP.0, FLICKER_GAIN_CLAMP.1);
+        }
+    }
+    out
+}
+
+/// Applies the deflicker exposure gain, blended by `strength` (0.5 gentle .. 2 strong).
+pub fn apply_flicker(frame: &mut [u8], w: usize, gain: f32, strength: f32) {
+    let g = (1.0 + strength.clamp(0.25, 4.0) * (gain - 1.0)).clamp(FLICKER_GAIN_CLAMP.0, FLICKER_GAIN_CLAMP.1);
+    if (g - 1.0).abs() < 0.002 {
+        return;
+    }
+    let mut lut = [0u8; 256];
+    for (v, o) in lut.iter_mut().enumerate() {
+        *o = ((v as f32 * g).round() as u16).min(255) as u8;
+    }
+    frame.par_chunks_mut(w * 3).for_each(|row| {
+        for p in row.chunks_exact_mut(3) {
+            p[0] = lut[p[0] as usize];
+            p[1] = lut[p[1] as usize];
+            p[2] = lut[p[2] as usize];
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Debanding
+// ---------------------------------------------------------------------------------------------
+
+/// Separable box mean of a `w` x `h` plane over `2r+1` neighbourhoods (edges repeat).
+fn box_mean(a: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    if r == 0 {
+        return a.to_vec();
+    }
+    let mut rows = vec![0f32; w * h];
+    rows.par_chunks_mut(w).enumerate().for_each(|(y, o)| {
+        let src = &a[y * w..(y + 1) * w];
+        for x in 0..w {
+            let (mut s, mut n) = (0f32, 0u32);
+            for xx in x.saturating_sub(r)..=(x + r).min(w - 1) {
+                s += src[xx];
+                n += 1;
+            }
+            o[x] = s / n as f32;
+        }
+    });
+    let mut out = vec![0f32; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, o)| {
+        for x in 0..w {
+            let (mut s, mut n) = (0f32, 0u32);
+            for yy in y.saturating_sub(r)..=(y + r).min(h - 1) {
+                s += rows[yy * w + x];
+                n += 1;
+            }
+            o[x] = s / n as f32;
+        }
+    });
+    out
+}
+
+/// Separable min and max of a `w` x `h` plane over `2r+1` neighbourhoods (edges repeat).
+fn box_minmax(a: &[f32], w: usize, h: usize, r: usize) -> (Vec<f32>, Vec<f32>) {
+    let pass = |src: &[f32], horizontal: bool, min: bool| -> Vec<f32> {
+        let mut out = vec![0f32; w * h];
+        out.par_chunks_mut(w).enumerate().for_each(|(y, o)| {
+            for x in 0..w {
+                let (mut v, mut first) = (0f32, true);
+                if horizontal {
+                    for xx in x.saturating_sub(r)..=(x + r).min(w - 1) {
+                        let t = src[y * w + xx];
+                        if first || (min && t < v) || (!min && t > v) {
+                            v = t;
+                            first = false;
+                        }
+                    }
+                } else {
+                    for yy in y.saturating_sub(r)..=(y + r).min(h - 1) {
+                        let t = src[yy * w + x];
+                        if first || (min && t < v) || (!min && t > v) {
+                            v = t;
+                            first = false;
+                        }
+                    }
+                }
+                o[x] = v;
+            }
+        });
+        out
+    };
+    let inner_min = pass(a, true, true);
+    let inner_max = pass(a, true, false);
+    (pass(&inner_min, false, true), pass(&inner_max, false, false))
+}
+
+/// Removes banding: a 5x5 neighbourhood whose gray range is at most `DEBAND_RANGE` (a flat run
+/// ending in a single-level step, grain excluded) is replaced with its mean. Texture and edges
+/// have a larger range and stay as they are.
+pub fn deband(frame: &mut [u8], w: usize, h: usize, gray: &[f32]) {
+    let r = DEBAND_RADIUS;
+    let (lo, hi) = box_minmax(gray, w, h, r);
+    let mean = box_mean(gray, w, h, r);
+    frame.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
+        for x in 0..w {
+            let i = y * w + x;
+            if hi[i] - lo[i] <= DEBAND_RANGE && mean[i] - gray[i] != 0.0 {
+                // shift the colour by the same amount as the gray, so the hue stays
+                let d = mean[i] - gray[i];
+                for c in 0..3 {
+                    row[x * 3 + c] = (row[x * 3 + c] as f32 + d).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    });
+}
+
+/// Lightweight gray plane from RGB.
+fn quick_gray(rgb: &[u8]) -> Vec<f32> {
+    rgb.par_chunks(3).map(|p| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32).collect()
 }
 
 /// Levels measured from a few frames (for the preview).
@@ -167,19 +417,81 @@ pub fn levels_of(frames: &[&[u8]], w: usize, h: usize) -> Levels {
     for f in frames {
         let im = image::RgbImage::from_raw(w as u32, h as u32, f.to_vec()).unwrap();
         let small = image::imageops::resize(&im, SW as u32, SH as u32, image::imageops::FilterType::Triangle);
-        let (l, _) = measure_levels(small.as_raw());
+        let (l, _, _) = measure_levels(small.as_raw());
         for c in 0..3 {
             sum.lo[c] += l.lo[c] / frames.len() as f32;
             sum.hi[c] += l.hi[c] / frames.len() as f32;
+            for k in 0..9 {
+                sum.q[c][k] += l.q[c][k] / frames.len() as f32;
+            }
         }
     }
     sum
 }
 
+/// Per-channel tone curves of *Restore faded*: every channel is stretched to 8..247 and moved
+/// `strength` of the way towards the common distribution (the mean of the three channels) at the
+/// points QP. A channel's range counts as at least 255 / 2.5 (a dark or flat channel is not
+/// stretched without limit).
+fn restore_lut(l: &Levels, strength: f32) -> [[f32; 256]; 3] {
+    // the ends of every channel as in Natural: a nearly black or white channel keeps the range of
+    // the others, so that a dark channel is not stretched into a colour that was never there
+    let mut q = l.q;
+    let mean_lo = (q[0][0] + q[1][0] + q[2][0]) / 3.0;
+    let mean_hi = (q[0][8] + q[1][8] + q[2][8]) / 3.0;
+    for qc in q.iter_mut() {
+        qc[0] = qc[0].min(mean_lo + 40.0);
+        qc[8] = qc[8].max(mean_hi - 40.0).max(qc[0] + 255.0 / 2.5);
+        for k in 1..9 {
+            qc[k] = qc[k].max(qc[k - 1] + 0.5);
+        }
+        for k in (1..8).rev() {
+            qc[k] = qc[k].min(qc[k + 1] - 0.5);
+        }
+    }
+    let mut target = [0f32; 9];
+    for k in 0..9 {
+        target[k] = (q[0][k] + q[1][k] + q[2][k]) / 3.0;
+    }
+    let span = (target[8] - target[0]).max(1.0);
+    let target = target.map(|t| 8.0 + (t - target[0]) / span * 239.0);
+    let interp = |v: f32, xs: &[f32], ys: &[f32]| -> f32 {
+        if v <= xs[0] {
+            return ys[0];
+        }
+        for k in 1..xs.len() {
+            if v <= xs[k] {
+                return ys[k - 1] + (v - xs[k - 1]) / (xs[k] - xs[k - 1]) * (ys[k] - ys[k - 1]);
+            }
+        }
+        ys[ys.len() - 1]
+    };
+    let mut lut = [[0f32; 256]; 3];
+    for c in 0..3 {
+        for v in 0..256 {
+            let x = v as f32;
+            let matched = interp(x, &q[c], &target);
+            let stretched = interp(x, &[q[c][0], q[c][8]], &[8.0, 247.0]);
+            // the curve moves a channel at most MAX_MOVE levels (a scene of one strong colour is
+            // not turned into its opposite), and not in the deep shadows, where a faded channel
+            // has no picture left and lifting it would only colour the black
+            let shadow = (stretched / SHADOW).clamp(0.0, 1.0);
+            let shadow = shadow * shadow * (3.0 - 2.0 * shadow);
+            lut[c][v] = stretched + strength * shadow * (matched - stretched).clamp(-MAX_MOVE, MAX_MOVE);
+        }
+    }
+    lut
+}
+
 /// Applies the colour restoration in place.
 pub fn apply_colour(frame: &mut [u8], w: usize, l: &Levels, mode: Colour) {
+    if mode == Colour::Restore {
+        let lut = restore_lut(l, RESTORE);
+        apply_lut(frame, w, &lut, 1.1);
+        return;
+    }
     let (target, blend, sat, curve) = match mode {
-        Colour::Off => return,
+        Colour::Off | Colour::Restore => return,
         Colour::Natural => ((8.0, 247.0), 0.8f32, 1.12f32, 0.0f32),
         Colour::Vivid => ((2.0, 253.0), 1.0, 1.3, 0.25),
     };
@@ -198,6 +510,11 @@ pub fn apply_colour(frame: &mut [u8], w: usize, l: &Levels, mode: Colour) {
             lut[c][v] = v as f32 + blend * (s - v as f32);
         }
     }
+    apply_lut(frame, w, &lut, sat);
+}
+
+/// Per-channel lookup tables and a saturation change around the luma.
+fn apply_lut(frame: &mut [u8], w: usize, lut: &[[f32; 256]; 3], sat: f32) {
     frame.par_chunks_mut(w * 3).for_each(|row| {
         for p in row.chunks_exact_mut(3) {
             let r = lut[0][p[0] as usize];
@@ -427,9 +744,9 @@ fn ring_median(g: &[f32], w: usize, h: usize, (x0, x1, y0, y1): (usize, usize, u
 fn refine_full(a: &[f32], b: &[f32], w: usize, h: usize, d: (i64, i64)) -> ((i64, i64), f32) {
     let cost = |dx: i64, dy: i64| -> f32 {
         let (mut e, mut n) = (0f32, 0usize);
-        for y in (h / 8..h * 7 / 8).step_by(6) {
+        for y in (h / 8..h * 7 / 8).step_by(2) {
             let sy = (y as i64 - dy).clamp(0, h as i64 - 1) as usize;
-            for x in (w / 8..w * 7 / 8).step_by(3) {
+            for x in (w / 8..w * 7 / 8).step_by(2) {
                 let sx = (x as i64 - dx).clamp(0, w as i64 - 1) as usize;
                 e += (a[y * w + x] - b[sy * w + sx]).abs();
                 n += 1;
@@ -463,6 +780,107 @@ fn pick<'a>(c: &Frame, list: &[Option<&'a Frame>], w: usize, h: usize, scale: f3
     None
 }
 
+// ---------------------------------------------------------------------------------------------
+// Noise
+// ---------------------------------------------------------------------------------------------
+//
+// Film grain and video noise differ in every frame, the picture does not. Every pixel is averaged
+// with the same place in the neighbouring film frames (aligned to the frame first), weighted by
+// how well the neighbourhood of the pixel agrees: where something moved, the neighbour differs
+// far more than the noise and takes no part, so moving things do not smear. A share of the removed
+// grain is put back, so that the picture keeps the look of film instead of turning waxy.
+
+const NR_MAX_RESIDUAL: f32 = 40.0; // a neighbour that lines up worse than this (a cut) is not used; motion is left to the weights
+const GRAIN_KEEP: f32 = 0.2; // share of the removed grain that is put back
+
+/// Mean of a w x h plane over 3 x 3 neighbourhoods (edges repeat).
+fn box3(a: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut rows = vec![0f32; w * h];
+    rows.par_chunks_mut(w).enumerate().for_each(|(y, o)| {
+        let r = &a[y * w..(y + 1) * w];
+        for x in 0..w {
+            o[x] = (r[x.saturating_sub(1)] + r[x] + r[(x + 1).min(w - 1)]) / 3.0;
+        }
+    });
+    let mut out = vec![0f32; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, o)| {
+        let (u, c, d) = (y.saturating_sub(1), y, (y + 1).min(h - 1));
+        for x in 0..w {
+            o[x] = (rows[u * w + x] + rows[c * w + x] + rows[d * w + x]) / 3.0;
+        }
+    });
+    out
+}
+
+/// Reduces the noise of `cur` (frame `c`, possibly already cleaned of dust) with the neighbouring
+/// film frames `others`. Returns the noise level measured (gray levels), or None when no
+/// neighbour lines up.
+fn reduce_noise(cur: &mut [u8], c: &Frame, others: &[&Frame], w: usize, h: usize, strength: f32) -> Option<f32> {
+    let scale = w as f32 / MW as f32;
+    let at = |i: usize, d: (i64, i64)| -> usize {
+        let (x, y) = ((i % w) as i64 - d.0, (i / w) as i64 - d.1);
+        (y.clamp(0, h as i64 - 1) * w as i64 + x.clamp(0, w as i64 - 1)) as usize
+    };
+    let mut used: Vec<(&Frame, (i64, i64))> = Vec::new();
+    for f in others {
+        let (d, e) = align(&c.small, &f.small, scale);
+        if e > NR_MAX_RESIDUAL {
+            continue;
+        }
+        let (d, rest) = refine_full(&c.gray, &f.gray, w, h, d);
+        if rest <= NR_MAX_RESIDUAL {
+            used.push((f, d));
+        }
+    }
+    if used.is_empty() {
+        return None;
+    }
+    // the noise level: the typical difference to the neighbour that lines up best (motion only
+    // raises it, so the smallest is taken); the median of |a - b| of two noisy values is 0.954 sigma
+    let sigma = used
+        .iter()
+        .map(|(f, d)| {
+            let mut v: Vec<f32> = (0..w * h).step_by(7).map(|i| (c.gray[i] - f.gray[at(i, *d)]).abs()).collect();
+            let m = v.len() / 2;
+            *v.select_nth_unstable_by(m, |a, b| a.partial_cmp(b).unwrap()).1 / 0.954
+        })
+        .fold(f32::INFINITY, f32::min)
+        .clamp(0.5, 30.0);
+    let scale_d = 3.0 * sigma * strength.clamp(0.25, 4.0);
+    // per neighbour and pixel: how well the 3 x 3 neighbourhood agrees -> weight
+    let weights: Vec<Vec<f32>> = used
+        .iter()
+        .map(|(f, d)| {
+            let diff: Vec<f32> = (0..w * h).into_par_iter().map(|i| (c.gray[i] - f.gray[at(i, *d)]).abs()).collect();
+            box3(&diff, w, h).into_par_iter().map(|m| (-(m / scale_d).powi(2)).exp()).collect()
+        })
+        .collect();
+    cur.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
+        for x in 0..w {
+            let i = y * w + x;
+            let mut sum = [row[x * 3] as f32, row[x * 3 + 1] as f32, row[x * 3 + 2] as f32];
+            let own = sum;
+            let mut ws = 1.0f32;
+            for ((f, d), wk) in used.iter().zip(&weights) {
+                let k = wk[i];
+                if k < 0.01 {
+                    continue;
+                }
+                let j = at(i, *d) * 3;
+                for ch in 0..3 {
+                    sum[ch] += k * f.rgb[j + ch] as f32;
+                }
+                ws += k;
+            }
+            for ch in 0..3 {
+                let den = sum[ch] / ws;
+                row[x * 3 + ch] = (den + GRAIN_KEEP * (own[ch] - den)).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    });
+    Some(sigma)
+}
+
 /// A frame with the gray copies the dust removal needs (computed once per frame).
 struct Frame {
     rgb: Vec<u8>,
@@ -487,6 +905,8 @@ pub struct Enhancer {
     /// video index of the first pushed frame
     frame0: usize,
     pub spots: usize,
+    /// noise level measured by the noise reduction: sum over frames, number of frames
+    pub noise: (f64, usize),
 }
 
 /// Frames needed before and after a frame for the dust removal.
@@ -495,7 +915,7 @@ pub const REACH: usize = 2;
 impl Enhancer {
     /// `first_frame`: video index of the first frame that will be pushed.
     pub fn new(s: EnhanceSettings, w: usize, h: usize, levels: Vec<Levels>, level_start: usize) -> Enhancer {
-        Enhancer { s, w, h, levels, level_start, window: Default::default(), first: 0, emitted: 0, spots: 0, frame0: 0 }
+        Enhancer { s, w, h, levels, level_start, window: Default::default(), first: 0, emitted: 0, spots: 0, frame0: 0, noise: (0.0, 0) }
     }
 
     /// Video index of the first pushed frame (for the colour levels).
@@ -512,11 +932,29 @@ impl Enhancer {
             let nexts: Vec<Option<&Frame>> = (1..=REACH).map(|d| self.window.get(k + d)).collect();
             self.spots += remove_dust(&mut cur, &self.window[k], &prevs, &nexts, self.w, self.h, self.s.dust_strength);
         }
+        if self.s.denoise {
+            let others: Vec<&Frame> = (1..=REACH).flat_map(|d| [k.checked_sub(d).map(|j| &self.window[j]), self.window.get(k + d)]).flatten().collect();
+            if let Some(sigma) = reduce_noise(&mut cur, &self.window[k], &others, self.w, self.h, self.s.denoise_strength) {
+                self.noise.0 += sigma as f64;
+                self.noise.1 += 1;
+            }
+        }
         if self.s.colour != Colour::Off {
             let l = if self.levels.len() == 1 { self.levels.first() } else { (self.frame0 + e).checked_sub(self.level_start).and_then(|i| self.levels.get(i)) };
             if let Some(l) = l {
                 apply_colour(&mut cur, self.w, l, self.s.colour);
             }
+        }
+        if self.s.deflicker {
+            let l = if self.levels.len() == 1 { self.levels.first() } else { (self.frame0 + e).checked_sub(self.level_start).and_then(|i| self.levels.get(i)) };
+            if let Some(l) = l {
+                apply_flicker(&mut cur, self.w, l.gain, self.s.deflicker_strength);
+            }
+        }
+        if self.s.deband {
+            // debanding: smooth flat areas where a run ends in a single-level step
+            let gray = quick_gray(&cur);
+            deband(&mut cur, self.w, self.h, &gray);
         }
         cur
     }
@@ -531,7 +969,7 @@ impl Enhancer {
 
     /// Adds the next frame; returns the frames that are ready.
     pub fn push(&mut self, f: Vec<u8>) -> Vec<Vec<u8>> {
-        let frame = if self.s.dust {
+        let frame = if self.s.needs_neighbours() {
             let (gray, small) = rayon::join(|| gray_full(&f), || small_gray(&f, self.w, self.h));
             Frame { rgb: f, gray, small }
         } else {
@@ -554,5 +992,178 @@ impl Enhancer {
             self.advance();
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A gray ramp seen through faded dyes: red lifted in the shadows, blue pressed down.
+    fn faded_ramp() -> Vec<u8> {
+        let mut f = Vec::new();
+        for y in 0..64 {
+            for x in 0..256 {
+                let v = (x as f32 + y as f32 * 0.1) / 262.4;
+                let (r, g, b) = (v.powf(0.7), v, v.powf(1.6));
+                f.extend([(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8]);
+            }
+        }
+        f
+    }
+
+    fn cast(f: &[u8], lo: f32, hi: f32) -> (f32, f32) {
+        let (mut rg, mut bg, mut n) = (0f32, 0f32, 0f32);
+        for p in f.chunks_exact(3) {
+            let y = (p[0] as f32 + p[1] as f32 + p[2] as f32) / 3.0;
+            if y >= lo && y < hi {
+                rg += p[0] as f32 - p[1] as f32;
+                bg += p[2] as f32 - p[1] as f32;
+                n += 1.0;
+            }
+        }
+        (rg / n, bg / n)
+    }
+
+    #[test]
+    fn restore_reduces_a_cast_that_changes_with_brightness() {
+        let mut f = faded_ramp();
+        let (l, _, _) = measure_levels(&f);
+        let before = (cast(&f, 40.0, 100.0), cast(&f, 100.0, 200.0));
+        apply_colour(&mut f, 256, &l, Colour::Restore);
+        let after = (cast(&f, 40.0, 100.0), cast(&f, 100.0, 200.0));
+        for ((r0, b0), (r1, b1)) in [(before.0, after.0), (before.1, after.1)] {
+            // 0.4 strength keeps a strongly saturated red from turning pink, so the cast is
+            // reduced by about a third to a half rather than by more than half.
+            assert!(r1.abs() < 0.7 * r0.abs() && b1.abs() < 0.7 * b0.abs(), "before ({r0:.1}, {b0:.1}), after ({r1:.1}, {b1:.1})");
+        }
+    }
+
+    #[test]
+    fn restore_keeps_a_neutral_picture_neutral() {
+        let mut f: Vec<u8> = (0..256 * 32).flat_map(|i| [(i % 256) as u8; 3]).collect();
+        let (l, _, _) = measure_levels(&f);
+        apply_colour(&mut f, 256, &l, Colour::Restore);
+        assert!(f.chunks_exact(3).all(|p| p[0].abs_diff(p[1]) <= 1 && p[2].abs_diff(p[1]) <= 1));
+    }
+
+    /// A frame from a gray picture `base` (w x h) with noise of `sigma` and the given seed.
+    fn noisy(base: &[f32], sigma: f32, seed: u64) -> Frame {
+        // independent noise for every pixel and frame (splitmix64 of the frame and the pixel)
+        let rnd = |i: usize, j: u64| -> f32 {
+            let mut z = (seed << 40) ^ ((i as u64) << 3) ^ j;
+            z = z.wrapping_add(0x9E3779B97F4A7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+            ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let rgb: Vec<u8> = base.iter().enumerate().flat_map(|(i, &v)| {
+            let n = (0..4).map(|j| rnd(i, j)).sum::<f32>() * 1.732;
+            let x = (v + sigma * n).round().clamp(0.0, 255.0) as u8;
+            [x, x, x]
+        }).collect();
+        let (w, h) = (320usize, 240usize);
+        let gray = gray_full(&rgb);
+        let small = small_gray(&rgb, w, h);
+        Frame { rgb, gray, small }
+    }
+
+    fn texture(dx: usize) -> Vec<f32> {
+        (0..240).flat_map(|y| (0..320).map(move |x| {
+            let (bx, by) = (((x + 1000 - dx) / 8) as i64, (y / 8) as i64);
+            let v = ((bx.wrapping_mul(73856093) ^ by.wrapping_mul(19349663)).rem_euclid(120) + 60) as f32;
+            v
+        })).collect()
+    }
+
+    #[test]
+    fn noise_is_reduced_in_a_still_picture() {
+        let base = texture(0);
+        let frames: Vec<Frame> = (0..5).map(|k| noisy(&base, 6.0, k)).collect();
+        let mut cur = frames[2].rgb.clone();
+        let others: Vec<&Frame> = [0, 1, 3, 4].iter().map(|&k| &frames[k]).collect();
+        let sigma = reduce_noise(&mut cur, &frames[2], &others, 320, 240, 1.0).expect("neighbours line up");
+        assert!((4.0..9.0).contains(&sigma), "measured noise {sigma}");
+        let err = |f: &[u8]| (f.chunks_exact(3).zip(&base).map(|(p, b)| (p[0] as f32 - b).powi(2)).sum::<f32>() / base.len() as f32).sqrt();
+        let (before, after) = (err(&frames[2].rgb), err(&cur));
+        assert!(after < 0.7 * before, "noise {before:.2} -> {after:.2}");
+    }
+
+    #[test]
+    fn a_moving_thing_does_not_smear() {
+        // a bright square that jumps 40 px from frame to frame over a still background
+        let pic = |sx: usize| -> Vec<f32> {
+            let mut b = texture(0);
+            for y in 100..140 {
+                for x in sx..sx + 40 {
+                    b[y * 320 + x] = 250.0;
+                }
+            }
+            b
+        };
+        let frames: Vec<Frame> = (0..5).map(|k| noisy(&pic(40 + 40 * k as usize), 3.0, k as u64)).collect();
+        let mut cur = frames[2].rgb.clone();
+        let others: Vec<&Frame> = [0, 1, 3, 4].iter().map(|&k| &frames[k]).collect();
+        reduce_noise(&mut cur, &frames[2], &others, 320, 240, 1.0);
+        // inside the square of this frame the picture stays bright, and where the square was in the
+        // other frames the background is not lit up
+        let mean = |x0: usize, f: &[u8]| -> f32 {
+            let mut s = 0f32;
+            for y in 105..135 {
+                for x in x0 + 5..x0 + 35 {
+                    s += f[(y * 320 + x) * 3] as f32;
+                }
+            }
+            s / 900.0
+        };
+        assert!(mean(120, &cur) > 240.0, "square {:.1}", mean(120, &cur));
+        assert!((mean(80, &cur) - mean(80, &frames[2].rgb)).abs() < 6.0, "ghost {:.1} vs {:.1}", mean(80, &cur), mean(80, &frames[2].rgb));
+    }
+
+    #[test]
+    fn restore_is_found_by_its_short_name_too() {
+        assert_eq!(Colour::parse("restore"), Some(Colour::Restore));
+        assert_eq!(Colour::parse("Restore faded"), Some(Colour::Restore));
+    }
+
+
+    #[test]
+    fn deband_smooths_a_flat_step_but_keeps_grain_and_edges() {
+        let w = 32;
+        let h = 32;
+        // left half value 100, right half 101: a single-level step in a flat area
+        let mut frame = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x < w / 2 { 100u8 } else { 101u8 };
+                let i = (y * w + x) * 3;
+                frame[i] = v;
+                frame[i + 1] = v;
+                frame[i + 2] = v;
+            }
+        }
+        let gray: Vec<f32> = frame.chunks_exact(3).map(|p| p[0] as f32).collect();
+        deband(&mut frame, w, h, &gray);
+        // the step is smoothed: the two sides are no longer a hard 1-level edge
+        let mid = (h / 2 * w + w / 2) * 3;
+        let left = frame[mid - 3];
+        let right = frame[mid];
+        assert!(left.abs_diff(right) <= 1, "step remains: {left} vs {right}");
+
+        // grain (a checkerboard of 100/140) has a big range and is kept
+        let mut grain = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if (x + y) % 2 == 0 { 100u8 } else { 140u8 };
+                let i = (y * w + x) * 3;
+                grain[i] = v;
+                grain[i + 1] = v;
+                grain[i + 2] = v;
+            }
+        }
+        let ggray: Vec<f32> = grain.chunks_exact(3).map(|p| p[0] as f32).collect();
+        let before = grain.clone();
+        deband(&mut grain, w, h, &ggray);
+        assert_eq!(grain, before, "grain was smoothed");
     }
 }

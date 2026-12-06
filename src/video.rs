@@ -125,6 +125,11 @@ pub struct VideoInfo {
     pub audio: bool,
     /// the picture uses the full 0-255 range (pc / yuvj); otherwise TV range 16-235
     pub full_range: bool,
+    /// black bars on the sides: only this part of the frame (x, width) is read and processed;
+    /// `w` is then the width of that part, and the bars are put back when the video is written
+    pub bars: Option<(usize, usize)>,
+    /// width of the whole frame (with the bars)
+    pub full_w: usize,
 }
 
 impl VideoInfo {
@@ -167,8 +172,72 @@ impl VideoInfo {
         if w == 0 || h == 0 {
             bail!("Could not determine the video size: {path}");
         }
-        Ok(VideoInfo { path: path.to_string(), w, h, fps, fps_text: format!("{a}/{b}"), duration, n, audio, full_range })
+        Ok(VideoInfo { path: path.to_string(), w, h, fps, fps_text: format!("{a}/{b}"), duration, n, audio, full_range, bars: None, full_w: w })
     }
+
+    /// Only the picture between the black side bars is read from now on.
+    pub fn use_bars(&mut self, x: usize, w: usize) {
+        self.bars = Some((x, w));
+        self.w = w;
+    }
+
+    /// ffmpeg filter that cuts the bars off a frame read from the file.
+    fn bar_filter(&self) -> Option<String> {
+        self.bars.map(|(x, w)| format!("crop={w}:{}:{x}:0", self.h))
+    }
+
+    /// ffmpeg filter that puts the bars back around a written frame (`out_w` x `out_h`), centred.
+    pub fn pad_filter(&self) -> Option<String> {
+        self.bars.map(|_| format!("pad={}:{}:(ow-iw)/2:(oh-ih)/2:black", self.full_w, self.h))
+    }
+}
+
+/// Finds black bars on the left and the right of the picture (a 4:3 film in a 16:9 video).
+/// A column belongs to a bar when it stays dark in nearly all of 15 frames spread over the video.
+/// Returns (x, width) of the picture between the bars, None when there are no clear bars on both sides.
+pub fn detect_side_bars(v: &VideoInfo) -> Option<(usize, usize)> {
+    const SW: usize = 480;
+    const SAMPLES: usize = 15;
+    const DARK: u8 = 32;
+    if v.w < 64 || v.h < 64 || v.duration <= 0.0 {
+        return None;
+    }
+    let sh = (SW * v.h / v.w).max(2) / 2 * 2;
+    let filter = format!("scale={SW}:{sh}:flags=area");
+    let mut brightest: Vec<Vec<u8>> = vec![Vec::new(); SW];
+    for k in 0..SAMPLES {
+        let t = v.duration * (k as f64 + 0.5) / SAMPLES as f64;
+        let Ok(mut r) = Reader::open(&v.path, Some(&filter), "gray", SW * sh, Some(t), Some(1)) else { return None };
+        if let Some(f) = r.next_frame() {
+            for (x, col) in brightest.iter_mut().enumerate() {
+                col.push((0..sh).map(|y| f[y * SW + x]).max().unwrap_or(0));
+            }
+        }
+    }
+    if brightest[0].len() < SAMPLES / 2 {
+        return None;
+    }
+    let dark: Vec<bool> = brightest
+        .into_iter()
+        .map(|mut c| {
+            c.sort_unstable();
+            c[c.len() * 9 / 10] < DARK
+        })
+        .collect();
+    bars_from_dark_columns(&dark).map(|(a, b)| {
+        // one column of margin on both sides (the edge of a bar is soft), even numbers for x264
+        let x = ((a + 1) * v.w / SW).div_ceil(2) * 2;
+        let end = ((SW - b - 1) * v.w / SW) / 2 * 2;
+        (x, end.saturating_sub(x))
+    })
+}
+
+/// (dark columns on the left, on the right) when both sides have a bar of at least 2 % of the width.
+fn bars_from_dark_columns(dark: &[bool]) -> Option<(usize, usize)> {
+    let n = dark.len();
+    let left = dark.iter().take_while(|&&d| d).count();
+    let right = dark.iter().rev().take_while(|&&d| d).count();
+    (left >= n / 50 && right >= n / 50 && left + right < n / 2).then_some((left, right))
 }
 
 /// Raw frame reader: every frame is `size` bytes.
@@ -179,8 +248,18 @@ pub struct Reader {
 }
 
 impl Reader {
-    /// `filter`: ffmpeg -vf (e.g. "scale=64:540:flags=area"), `pix_fmt`: "rgb24", "gray" or "yuv420p".
-    pub fn new(path: &str, filter: Option<&str>, pix_fmt: &str, size: usize, start_s: Option<f64>, max_frames: Option<usize>) -> Result<Reader> {
+    /// Frames of the video `v`: only the picture between its black side bars when it has them.
+    /// `filter`: ffmpeg -vf after that (e.g. "scale=64:540:flags=area"), `pix_fmt`: "rgb24", "gray" or "yuv420p".
+    pub fn new(v: &VideoInfo, filter: Option<&str>, pix_fmt: &str, size: usize, start_s: Option<f64>, max_frames: Option<usize>) -> Result<Reader> {
+        let vf = match (v.bar_filter(), filter) {
+            (Some(b), Some(f)) => Some(format!("{b},{f}")),
+            (b, f) => b.or_else(|| f.map(str::to_string)),
+        };
+        Reader::open(&v.path, vf.as_deref(), pix_fmt, size, start_s, max_frames)
+    }
+
+    /// Frames of the file `path` as they are.
+    pub fn open(path: &str, filter: Option<&str>, pix_fmt: &str, size: usize, start_s: Option<f64>, max_frames: Option<usize>) -> Result<Reader> {
         let mut c = command("ffmpeg")?;
         c.args(["-v", "error"]);
         if let Some(a) = start_s {
@@ -293,6 +372,27 @@ mod tests {
     fn parses_the_btbn_build_date() {
         let line = "ffmpeg version N-128560-g967f0ffb10-20261107 Copyright (c) 2000-2026 the FFmpeg developers";
         assert_eq!(parse_ffmpeg_build_date(line), Some(20261107));
+    }
+
+    #[test]
+    fn side_bars_need_a_dark_edge_on_both_sides() {
+        let cols = |l: usize, r: usize| -> Vec<bool> { (0..100).map(|x| x < l || x >= 100 - r).collect() };
+        assert_eq!(bars_from_dark_columns(&cols(12, 12)), Some((12, 12)));
+        assert_eq!(bars_from_dark_columns(&cols(12, 0)), None);
+        assert_eq!(bars_from_dark_columns(&cols(1, 1)), None);
+        // a dark picture is not a bar
+        assert_eq!(bars_from_dark_columns(&cols(40, 40)), None);
+    }
+
+    #[test]
+    fn the_bars_are_cut_on_reading_and_put_back_on_writing() {
+        let mut v = VideoInfo { path: String::new(), w: 1920, h: 1080, fps: 17.0, fps_text: "17/1".into(), duration: 1.0, n: 17, audio: false, full_range: false, bars: None, full_w: 1920 };
+        assert_eq!(v.bar_filter(), None);
+        assert_eq!(v.pad_filter(), None);
+        v.use_bars(234, 1452);
+        assert_eq!(v.w, 1452);
+        assert_eq!(v.bar_filter().as_deref(), Some("crop=1452:1080:234:0"));
+        assert_eq!(v.pad_filter().as_deref(), Some("pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black"));
     }
 
     #[test]

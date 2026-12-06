@@ -97,6 +97,33 @@ After you review a film you can teach the application your corrections with
 `training/teach_privacy_safe.py` (uses only report/edits metadata + public sources). Keep the
 resulting `*_personal.onnx` model for yourself; `scripts/package.ps1` excludes it from distribution.
 
+## Local profile model (`slip_classifier_kf_v2`, 2026-12-05, not for distribution)
+
+`slip_classifier_kf_v2.onnx` is a fine-tune of the shipped `slip_classifier.pt` trained in a
+10-hour privacy-safe run. It used **no private video frames**: the only input from the private
+film was its **text repair report** (timestamps, confidences, frame-line positions, actions), which
+`training/emulate_from_report.py` turns into a slip profile drawn synthetically onto **public**
+8 mm sources.
+
+- Emulations (seeds): Wildwood60s (42, 40 000 frames), KodakCompilation (43), MickeyMouse-RunawayTrain
+  (44), cscrm_00008 (45) — 20 000 frames each of the latter three. `cscrm_00008` has unknown
+  copyright status and is used for local training only (see the exclusion above).
+- Negatives: original frames of `public_8mm_sources/_verified` transfers plus their edge frames as
+  hard negatives (`train_emulated.py --hard-weight 3`).
+- v1: 3 000 steps, lr 3e-4; v2: 4 000 steps, lr 3e-4 from the shipped model.
+- Held-out synthetic evaluation (no slips in three of the videos): v2 F1 0.906 on
+  `emu_fixed_oregon_v2` (P 0.841, R 0.982) versus 0.810 for the shipped model, and F1 0.923 on
+  `emu_fixed_098244` (P 0.943, R 0.905) versus 0.875 shipped. On slip-free videos the false
+  positives per 400 frames are: `ia_098244_like` 50 (shipped 43, v1 11), `michigan_98594_like_v2`
+  16 (shipped 48, v1 3), `oregon_v42` 38 (shipped 29, v1 2). v2 has the best recall/F1 but more
+  false alarms in clean films than v1; use the run table review and prefer v1 (or the shipped
+  model) for films transferred without slips.
+- Operating point 0.3 (same metadata as the shipped model). Regression on the public
+  `internet_archive/098244.mp4`: both models found 7 runs and repaired 5 (40 frames).
+- **Because it is derived from the private film's report profile (and uses cscrm_00008), keep this
+  model local. Do not publish it.** The shipped `slip_classifier.onnx` remains the distributable
+  model.
+
 ## Public verified-source model (`slip_classifier_public.onnx`)
 
 `models/slip_classifier_public.onnx` (same architecture as the shipped classifier) is a model

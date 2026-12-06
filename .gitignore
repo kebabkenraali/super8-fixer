@@ -14,3 +14,14 @@ super8fixer_settings.json
 *_personal.json
 *.part
 
+# the user's own films and everything made from them never go into the repository
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.wav
+*_repair_report.txt
+*_cadence.csv
+*_path.csv
+*_stabilize.csv
+/*_before_after.png

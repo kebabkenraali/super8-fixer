@@ -25,7 +25,7 @@ pub struct StabilizeSettings {
 
 impl Default for StabilizeSettings {
     fn default() -> Self {
-        StabilizeSettings { on: false, smoothing: 6.0, border: 0.02 }
+        StabilizeSettings { on: true, smoothing: 4.0, border: 0.015 }
     }
 }
 

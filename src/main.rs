@@ -128,7 +128,7 @@ Repair:
   --skip 03:37-03:44     never repair runs in this range (repeatable)
   --force 03:37-03:44    always repair runs in this range (repeatable)
   --no-model             do not use the slip classifier
-  --model-threshold 0.5  classifier probability needed to repair a run
+  --model-threshold 0.45 classifier probability needed to repair a run
   --model-min-confidence 0.12  minimum heuristic confidence even when the classifier accepts
   --edge-confidence 0.55  confidence required when the classifier did not judge the run
   --frame-normal-p 0.1   a frame is left as it is below this calibrated probability
@@ -138,17 +138,29 @@ Repair:
   --splice-reject-p 0.05 reject a splice repair at or below this classifier score...
   --splice-min-confidence 0.5  ...unless heuristic confidence reaches this
   --after-repair-p 0.5   do not repair a run whose frames, rolled as the repair would roll them,
-                         look like a slip at least this much and no less than before (1 = never undo)
+                         look like a slip at least this much and no less than before (1 = never undo);
+                         a clear score (>= 0.7) that drops by less than 0.25 is also rejected
+  --no-slips             do not repair frame-line slips (a film transferred without them): only
+                         dust, colours, stabilization and the other picture steps
+  --repair-only          repair slips only: no dust, colours, denoise, flicker, debanding, crop or
+                         stabilization (for a second pass on a video that was already processed)
   --roll-only            only roll the frames, do not rebuild them from neighbours
   --refine               experimental: automatic seam refinement against neighbouring frames
   Edits saved in the window (VIDEO.s8edits.json) are applied automatically.
 Picture:
   --no-dust              do not remove dust and dirt
   --dust-strength 1.0    dust sensitivity, 0.5 (clear spots only) .. 2.0 (also faint ones)
-  --colour natural       colour restoration: off, natural or vivid
+  --denoise              reduce film grain and noise with the neighbouring film frames (moving
+                         things are left alone, a little grain is kept)
+  --denoise-strength 1.0 0.5 (gentle) .. 2.0 (strong)
+  --deflicker            even out exposure flicker between film frames (slow fades are kept)
+  --deflicker-strength 1.0 0.5 (gentle) .. 2.0 (strong)
+  --deband               smooth false contours (banding) in flat areas; grain and edges stay
+  --colour restore       colour restoration: off, natural, vivid or restore (tone curves for
+                         faded film: also removes a cast that changes with brightness)
   --no-crop              do not crop the top and bottom (auto crop is on by default)
-  --max-crop-top-share 0.1     largest share of the height the auto crop cuts from the top (0 .. 0.2, 0 = never)
-  --max-crop-bottom-share 0.1  the same for the bottom
+  --max-crop-top-share 0.01    largest share of the height the auto crop cuts from the top (0 .. 0.2, 0 = never)
+  --max-crop-bottom-share 0.01 the same for the bottom
   --no-preserve-aspect-ratio   keep the cropped size; by default the sides are cut in proportion
                          and the picture is scaled back to the original size
 Film frames:
@@ -157,9 +169,12 @@ Film frames:
                          done on the real film frames and the repeats are put back at the end
   --film-rate            write the video at the film's own rate, without the repeated frames
                          (same length, the sound stays in step)
+  --no-side-bars         process the whole frame; by default black bars on the left and the right
+                         (a 4:3 film in a 16:9 video) are found and only the picture between them
+                         is processed
   --stabilize            steady the picture: gate weave and camera shake
-  --stabilize-smoothing 6      film frames the path of the picture is smoothed over (1 .. 12)
-  --stabilize-border 0.02      the most the picture is moved, as a share of its size (0.005 .. 0.05);
+  --stabilize-smoothing 4      film frames the path of the picture is smoothed over (1 .. 12)
+  --stabilize-border 0.015     the most the picture is moved, as a share of its size (0.005 .. 0.05);
                          this much is cut from every side of the repaired video
 Compare:
   --at 05:10             centre of the clip (default: the middle of the first repaired run)
@@ -200,30 +215,41 @@ fn command_line(args: Vec<String>) -> Result<()> {
     let out = a.value("-o").or_else(|| a.value("--output"));
     let output_dir = a.value("--output-dir").or_else(|| a.value("--outdir"));
     let colour = match a.value("--colour").or_else(|| a.value("--color")) {
-        Some(c) => enhance::Colour::parse(&c).ok_or_else(|| anyhow!("--colour must be off, natural or vivid"))?,
-        None => enhance::Colour::Natural,
+        Some(c) => enhance::Colour::parse(&c).ok_or_else(|| anyhow!("--colour must be off, natural, vivid or restore"))?,
+        None => enhance::Colour::default(),
     };
-    let rs = repair::RepairSettings {
+    let mut rs = repair::RepairSettings {
         threshold: a.number("--threshold", 0.45f32)?,
         use_model: !a.flag("--no-model"),
-        model_threshold: a.number("--model-threshold", 0.5f32)?,
+        model_threshold: a.number("--model-threshold", 0.45f32)?,
         skip: a.values("--skip"),
         force: a.values("--force"),
         assemble: !a.flag("--roll-only"),
         refine: a.flag("--refine"),
-        enhance: enhance::EnhanceSettings { dust: !a.flag("--no-dust"), dust_strength: a.number("--dust-strength", 1.0f32)?, colour },
+        enhance: enhance::EnhanceSettings {
+            dust: !a.flag("--no-dust"),
+            dust_strength: a.number("--dust-strength", 1.0f32)?,
+            colour,
+            denoise: a.flag("--denoise"),
+            denoise_strength: within(a.number("--denoise-strength", 1.0f32)?, 0.5, 2.0, "--denoise-strength")?,
+            deflicker: a.flag("--deflicker"),
+            deflicker_strength: a.number("--deflicker-strength", 1.0f32)?,
+            deband: a.flag("--deband"),
+        },
         auto_crop: !a.flag("--no-crop"),
         output_dir: output_dir.clone(),
-        max_crop_top_share: share(a.number("--max-crop-top-share", 0.10f64)?, "--max-crop-top-share")?,
-        max_crop_bottom_share: share(a.number("--max-crop-bottom-share", 0.10f64)?, "--max-crop-bottom-share")?,
+        max_crop_top_share: share(a.number("--max-crop-top-share", 0.01f64)?, "--max-crop-top-share")?,
+        max_crop_bottom_share: share(a.number("--max-crop-bottom-share", 0.01f64)?, "--max-crop-bottom-share")?,
         preserve_aspect_ratio: !a.flag("--no-preserve-aspect-ratio"),
         rotate_compare: a.flag("--rotate"),
         cadence: !a.flag("--no-cadence"),
         film_rate: a.flag("--film-rate"),
+        side_bars: !a.flag("--no-side-bars"),
+        repair_slips: !a.flag("--no-slips"),
         stabilize: stabilize::StabilizeSettings {
             on: a.flag("--stabilize"),
-            smoothing: within(a.number("--stabilize-smoothing", 6.0f32)?, 1.0, 12.0, "--stabilize-smoothing")?,
-            border: within(a.number("--stabilize-border", 0.02f32)?, 0.005, 0.05, "--stabilize-border")?,
+            smoothing: within(a.number("--stabilize-smoothing", 4.0f32)?, 1.0, 12.0, "--stabilize-smoothing")?,
+            border: within(a.number("--stabilize-border", 0.015f32)?, 0.005, 0.05, "--stabilize-border")?,
         },
         crf: a.number("--crf", 16u32)?,
         preset: a.value("--preset").unwrap_or_else(|| "medium".into()),
@@ -239,6 +265,23 @@ fn command_line(args: Vec<String>) -> Result<()> {
         edge_confidence: a.number("--edge-confidence", 0.55f32)?,
         after_repair_p: a.number("--after-repair-p", 0.5f32)?,
     };
+    // a second pass on an already processed video: only the slip repair, nothing that would be
+    // applied twice (colours, stabilization, crop, dust) or re-encoded for nothing
+    if a.flag("--repair-only") {
+        let e = &rs.enhance;
+        rs.enhance = enhance::EnhanceSettings {
+            dust: false,
+            dust_strength: e.dust_strength,
+            colour: enhance::Colour::Off,
+            denoise: false,
+            denoise_strength: e.denoise_strength,
+            deflicker: false,
+            deflicker_strength: e.deflicker_strength,
+            deband: false,
+        };
+        rs.auto_crop = false;
+        rs.stabilize.on = false;
+    }
     let analyze_only = a.flag("--analyze-only");
     let at = a.value("--at");
     let seconds = a.number("--seconds", 10.0f64)?;

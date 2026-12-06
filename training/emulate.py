@@ -300,7 +300,7 @@ class Scanner:
         if s.scale < 1:
             k = k.resize((int(W * s.scale), int(H * s.scale)), Image.BOX).resize((W, H), Image.BICUBIC)
         if s.blur:
-            k = k.filter(ImageFilter.GaussianBlur(s.blur))
+            k = k.filter(ImageFilter.GaussianBlur(float(s.blur)))
         return np.asarray(k)
 
 

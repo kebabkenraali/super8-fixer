@@ -24,12 +24,20 @@ struct Settings {
     video: String,
     threshold: f32,
     use_model: bool,
+    /// repair frame-line slips
+    #[serde(default = "default_on")]
+    repair_slips: bool,
     model_threshold: f32,
     assemble: bool,
     refine: bool,
     dust: bool,
     dust_strength: f32,
     colour: Colour,
+    /// temporal noise reduction
+    #[serde(default)]
+    denoise: bool,
+    #[serde(default = "default_denoise_strength")]
+    denoise_strength: f32,
     /// cut the top and bottom so a leftover frame line stays out of the picture
     #[serde(default = "default_on")]
     auto_crop: bool,
@@ -67,6 +75,14 @@ struct Settings {
     /// length of the side-by-side clip in seconds; 0 = the whole video
     #[serde(default = "default_compare_seconds")]
     compare_seconds: f64,
+    /// exposure flicker correction
+    #[serde(default)]
+    deflicker: bool,
+    #[serde(default = "default_deflicker_strength")]
+    deflicker_strength: f32,
+    /// remove banding: long flat runs that end in a single-level step
+    #[serde(default)]
+    deband: bool,
 }
 
 impl Default for Settings {
@@ -77,18 +93,24 @@ impl Default for Settings {
             video: String::new(),
             threshold: r.threshold,
             use_model: r.use_model,
+            repair_slips: r.repair_slips,
             model_threshold: r.model_threshold,
             assemble: r.assemble,
             refine: r.refine,
             dust: e.dust,
             dust_strength: e.dust_strength,
             colour: e.colour,
+            denoise: e.denoise,
+            denoise_strength: e.denoise_strength,
+            deflicker: e.deflicker,
+            deflicker_strength: e.deflicker_strength,
+            deband: e.deband,
             auto_crop: true,
             output_dir: String::new(),
             preserve_aspect_ratio: true,
             crf: r.crf,
-            max_crop_top_share: 0.10,
-            max_crop_bottom_share: 0.10,
+            max_crop_top_share: r.max_crop_top_share,
+            max_crop_bottom_share: r.max_crop_bottom_share,
             rotate_compare: false,
             preset: r.preset,
             gpu: true,
@@ -105,6 +127,12 @@ impl Default for Settings {
 
 fn default_on() -> bool {
     true
+}
+fn default_denoise_strength() -> f32 {
+    1.0
+}
+fn default_deflicker_strength() -> f32 {
+    1.0
 }
 fn default_smoothing() -> f32 {
     StabilizeSettings::default().smoothing
@@ -123,7 +151,7 @@ fn compare_label(seconds: f64) -> &'static str {
     COMPARE_LENGTHS.iter().find(|l| l.0 == seconds).map_or("10 seconds", |l| l.1)
 }
 fn default_max_share() -> f64 {
-    0.10
+    RepairSettings::default().max_crop_top_share
 }
 
 fn settings_file() -> PathBuf {
@@ -157,12 +185,13 @@ impl Settings {
         repair::RepairSettings {
             threshold: self.threshold,
             use_model: self.use_model,
+            repair_slips: self.repair_slips,
             model_threshold: self.model_threshold,
             skip: vec![],
             force: vec![],
             assemble: self.assemble,
             refine: self.refine,
-            enhance: EnhanceSettings { dust: self.dust, dust_strength: self.dust_strength, colour: self.colour },
+            enhance: EnhanceSettings { dust: self.dust, dust_strength: self.dust_strength, colour: self.colour, denoise: self.denoise, denoise_strength: self.denoise_strength, deflicker: self.deflicker, deflicker_strength: self.deflicker_strength, deband: self.deband },
             auto_crop: self.auto_crop,
             preserve_aspect_ratio: self.preserve_aspect_ratio,
             max_crop_top_share: self.max_crop_top_share,
@@ -557,6 +586,8 @@ impl App {
         let busy = self.job.is_some();
         ui.heading("Repair");
         ui.add_enabled_ui(!busy, |ui| {
+            ui.checkbox(&mut self.s.repair_slips, "Repair frame-line slips")
+                .on_hover_text("Off for a film transferred without slips (the frame line never moves into the picture): no run is repaired unless you tick it, and only dust, colours, stabilization and the other picture steps are done. Takes effect on the next analysis.");
             ui.checkbox(&mut self.s.use_model, "Slip classifier (neural network)")
                 .on_hover_text("Tells real slips from straight horizontal edges (horizons, window frames). models\\slip_classifier.onnx");
             ui.horizontal(|ui| {
@@ -575,7 +606,7 @@ impl App {
         });
         ui.separator();
         ui.heading("Picture");
-        let picture = |s: &Settings| (s.dust, s.dust_strength, s.colour, s.auto_crop, s.max_crop_top_share, s.max_crop_bottom_share, s.cadence);
+        let picture = |s: &Settings| (s.dust, s.dust_strength, s.denoise, s.denoise_strength, s.colour, s.auto_crop, s.max_crop_top_share, s.max_crop_bottom_share, s.cadence);
         let before = picture(&self.s);
         ui.add_enabled_ui(!busy, |ui| {
             ui.checkbox(&mut self.s.dust, "Remove dust and dirt")
@@ -587,6 +618,15 @@ impl App {
                         .on_hover_text("Higher also removes faint spots, lower only clear ones");
                 });
             });
+            ui.checkbox(&mut self.s.denoise, "Reduce grain and noise")
+                .on_hover_text("Averages every pixel with the same place in the neighbouring film frames where they agree, so grain and video noise go down while moving things are left alone. A little grain is kept so that the picture still looks like film. Slower.");
+            ui.add_enabled_ui(self.s.denoise, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Strength");
+                    ui.add(egui::Slider::new(&mut self.s.denoise_strength, 0.5..=2.0).step_by(0.1))
+                        .on_hover_text("Higher removes more grain; very high can soften fine detail in motion");
+                });
+            });
             ui.horizontal(|ui| {
                 ui.label("Colours");
                 egui::ComboBox::from_id_salt("colour").selected_text(self.s.colour.label()).show_ui(ui, |ui| {
@@ -595,7 +635,7 @@ impl App {
                     }
                 })
                 .response
-                .on_hover_text("Natural: removes the colour cast of faded film and restores contrast. Vivid: stronger contrast and colours.");
+                .on_hover_text("Natural: removes the colour cast of faded film and restores contrast. Vivid: stronger contrast and colours. Restore faded: tone curves per colour channel, also for a cast that changes with brightness (for example red shadows and green highlights); may tone down strongly coloured scenes.");
             });
              ui.checkbox(&mut self.s.auto_crop, "Auto crop top and bottom")
                  .on_hover_text("Cuts the top and the bottom so the gate line, and a leftover slip near the edge, stay out of the picture. A horizon does not set the cut. The sliders set the most that is cut from each side. The yellow lines in Before show the cut.");
@@ -1236,8 +1276,9 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"max_crop_top_share":0.05}"#).unwrap();
         let r = s.repair();
         // film cadence on, the frame rate of the source, no stabilization, a 10-second clip
+        // (old settings files keep no stabilization; new ones get StabilizeSettings::default())
         assert!(r.cadence && !r.film_rate && !r.stabilize.on);
-        assert_eq!(r.stabilize, StabilizeSettings::default());
+        assert_eq!(r.stabilize, StabilizeSettings { on: false, ..StabilizeSettings::default() });
         assert_eq!(s.compare_seconds, 10.0);
         assert_eq!(compare_label(s.compare_seconds), "10 seconds");
         assert_eq!(compare_label(0.0), "Whole video");

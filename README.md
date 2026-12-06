@@ -35,12 +35,12 @@ A local Windows application (GUI + command line) for repairing digitized **Super
 - **The film's own frame rate**: *Write at the film's own frame rate* (`--film-rate`) leaves the
   repeats out, so the repaired video runs at for example 18 fps and every frame is a real film
   frame. The length stays exactly the same and the sound stays in step.
-- **Stabilization** (off by default): *Stabilize the picture* (`--stabilize`) steadies gate weave,
+- **Stabilization** (on by default in the window, `--stabilize` on the command line): *Stabilize the picture* steadies gate weave,
   the film never sitting in exactly the same place twice, and camera shake; pans stay. The movement
   of the whole picture is measured between film frames by phase correlation and every frame is
   moved onto a smooth path with sub-pixel accuracy. Where the movement cannot be measured reliably
   (cuts, blur, dark or flat pictures) the frames are left exactly as they are. The picture is moved
-  by at most the *Border* (2 % by default), which is cut from every side of the repaired video.
+  by at most the *Border* (1.5 % by default), which is cut from every side of the repaired video.
   The stabilization shows in the side-by-side clip, not in the Before/After pictures; the clip cuts
   the same border from both halves. Dark and flat pictures, which have too little detail for a
   reliable measurement, are left as they are, and the correction of slow camera shake approaches the
@@ -63,8 +63,46 @@ A local Windows application (GUI + command line) for repairing digitized **Super
   straight edge in the picture that was taken for a frame line (the top of a bus or car window, a
   shadow) leaves a new seam in the middle of the picture. When the classifier is at least as sure of
   a slip after the roll as before it, the run is not repaired (`--after-repair-p`, default 0.5; 1
-  turns the check off). The report shows the value in the *after* column. In the test film this
-  removed 2 wrong repairs and kept every real slip that was checked by eye.
+  turns the check off); a clear score (0.7 or more) that drops by less than 0.25 is rejected too.
+  An independent check measures the row step at the tracked line before and after the roll: when
+  the seam is still there (the strongest step is at least 85 % of the line's), the run is not
+  repaired even if the classifier likes the result. The report shows the value in the *after*
+  column and the measured seam. In the test film this removed 2 wrong repairs and kept every real
+  slip that was checked by eye.
+- **Colours: Restore faded** (`--colour restore`): faded film often has a cast that changes with
+  brightness, for example red shadows and green highlights, because the dye layers fade
+  differently. *Natural* stretches every channel between its ends and leaves such a cast in the
+  mid-tones; *Restore faded* corrects every channel with a tone curve at nine points from the
+  shadows to the highlights. It moves a channel at most about 12 levels, leaves the deep shadows alone
+  (blacks stay black) and is smoothed over each scene. Scenes of one strong colour can come out a
+  little toned down; *Restore faded* is the default, *Natural* stays closer to the original.
+- **Black side bars** (a 4:3 film in a 16:9 video) are found automatically. Only the picture
+  between them is analysed and processed, so the bars no longer distort the colour restoration,
+  the slip detection or the stabilization, and they are put back in the repaired video
+  (`--no-side-bars` processes the whole frame).
+- **Smaller auto crop**: a run the classifier rejected, is unsure of, or that the self-check found
+  to be an edge in the picture no longer sets the crop for the whole film. In films transferred
+  without slips the crop went from 10 % to 0–7 % of the height.
+- **Repair frame-line slips** can be turned off (`--no-slips`): for a film transferred without
+  slips, where every detected run is an edge in the picture, only dust, colours, stabilization and
+  the other picture steps are done.
+- **Repair only** (`--repair-only`) for a second pass on a video that was already processed: only
+  the slip repair is done, without dust, colours, denoise, flicker, debanding, crop or
+  stabilization, so nothing is applied twice.
+- **Reduce grain and noise** (experimental, off by default; `--denoise`, `--denoise-strength`):
+  every pixel is averaged with the same place in the neighbouring film frames where they agree,
+  so moving things do not smear, and a fifth of the grain is kept so the picture still looks like
+  film. On a grainy hand-held film the grain went down by about 30 % without ghosting. It costs
+  about 0.1 s per film frame.
+- **Even out exposure flicker** (off by default; `--deflicker`, `--deflicker-strength`): the
+  median brightness of every film frame is measured, smoothed over each scene and every frame is
+  moved a few grey levels toward that trend, so the frame-to-frame brightness jumps of the scan
+  are removed. Slow fades and pans are kept, scenes are not mixed, and the gain is limited to
+  0.75-1.33 so a single dark or bright frame cannot spoil the picture. `--deflicker-strength`
+  scales the correction: 0.5 is gentle, 1.0 the default, 2.0 strong.
+- **Smooth banding** (off by default; `--deband`): flat areas that end in a single-level step --
+  false contours in skies, walls and skin tones -- are averaged with their 5x5 neighbourhood when
+  the local grey range is at most 3 levels. Real edges and film grain stay as they are.
 - The analysis cache has a new format: the first analysis of a video with 1.6.0 runs in full.
 
 ## What was new in 1.5.1
@@ -145,7 +183,11 @@ At a splice (a joint in the film) a short run is replaced with the nearest clean
 - **Colour restoration**: every colour channel is stretched between its darkest and brightest values,
   which removes the cast of faded film and restores contrast; the levels are smoothed over each scene so
   that the picture does not flicker. *Natural* stays close to the original, *Vivid* adds contrast and
-  saturation.
+  saturation, *Restore faded* also corrects a cast that changes with brightness (per-channel tone
+  curves).
+- **Flicker leveling and debanding** (optional): `--deflicker` evens out exposure flicker between
+  film frames while keeping slow fades, and `--deband` smooths false contours in flat areas without
+  touching grain or edges.
 - **3. Side-by-side clip**: a 10-second clip with the original on the left and the result on the right,
   for checking or showing the repair.
 - **Learns from your corrections** (optional): `training/finetune_from_edits.py` fine-tunes the slip
@@ -217,12 +259,12 @@ Super8Fixer.exe compare film.mp4 --at 10:56
 Super8Fixer.exe compare film.mp4 --all --stabilize
 ```
 
-`--max-crop-top-share` and `--max-crop-bottom-share` (0 to 0.2, default 0.1) limit the auto crop on
+`--max-crop-top-share` and `--max-crop-bottom-share` (0 to 0.2, default 0.01) limit the auto crop on
 each side; `--no-crop` turns it off. `--no-preserve-aspect-ratio` keeps the cropped size instead of
 restoring the original size.
 
-`--stabilize` steadies the picture; `--stabilize-smoothing` (1 to 12 film frames, default 6) sets
-how slow a movement is still steadied and `--stabilize-border` (0.005 to 0.05, default 0.02) the
+`--stabilize` steadies the picture (on by default in the window); `--stabilize-smoothing` (1 to 12 film frames, default 4) sets
+how slow a movement is still steadied and `--stabilize-border` (0.005 to 0.05, default 0.015) the
 most the picture is moved, which is also what is cut from every side. `--film-rate` writes the
 video at the film's own frame rate; `--no-cadence` processes every video frame on its own.
 

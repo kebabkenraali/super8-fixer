@@ -50,9 +50,13 @@ def parse_report(path: str, fps: float) -> list[ReportRun]:
     runs = []
     with open(path, encoding="utf-8", errors="replace") as f:
         lines = f.read().splitlines()
+    # The current report has an "after" column at index 5, which shifts the frame line to 6.
+    # finetune_from_edits.py detects the same format from the header; use the same rule here so a
+    # numeric "after" is never mistaken for the frame-line percentage.
+    has_after = bool(lines) and "after" in lines[0].lower()
     for row in lines[1:]:
         o = row.split()
-        if len(o) < 7:
+        if len(o) < (8 if has_after else 7):
             continue
         try:
             a = int(round(seconds(o[0]) * fps))
@@ -60,8 +64,12 @@ def parse_report(path: str, fps: float) -> list[ReportRun]:
             frames_n = int(o[2])
             conf = float(o[3])
             mp = None if o[4] == "-" else float(o[4])
-            line = float(o[5])
-            action = " ".join(o[6:])
+            if has_after:
+                line = float(o[6])
+                action = " ".join(o[7:])
+            else:
+                line = float(o[5])
+                action = " ".join(o[6:])
         except Exception:
             continue
         if b <= a:

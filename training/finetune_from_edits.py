@@ -35,14 +35,21 @@ def parse_report(video, fps):
     if not os.path.exists(rep):
         sys.exit(f"Repair report not found: {rep}\nAnalyze the video in Super8Fixer.exe first.")
     runs = []
-    for row in open(rep, encoding="utf-8").read().splitlines()[1:]:
+    with open(rep, encoding="utf-8") as f:
+        rows = f.read().splitlines()
+    has_after = "after" in rows[0].lower()
+    for row in rows[1:]:
         o = row.split()
         if len(o) < 6:
             continue
-        # columns: start end frames confidence model line% action...
+        # columns: start end frames confidence model [after] frame_line(%) action...
         a, b = int(round(seconds(o[0]) * fps)), int(round(seconds(o[1]) * fps))
-        line = float(o[5]) / 100.0
-        action = " ".join(o[6:])
+        if has_after:
+            line = float(o[6]) / 100.0
+            action = " ".join(o[7:])
+        else:
+            line = float(o[5]) / 100.0
+            action = " ".join(o[6:])
         runs.append((a, b, line, action))
     return runs
 

@@ -325,7 +325,7 @@ mod tests {
     #[test]
     fn the_film_rate_keeps_the_length_of_the_video() {
         let c = Cadence::detect(&film_18_in_25(1000, 4), 25.0);
-        let v = VideoInfo { path: String::new(), w: 2, h: 2, fps: 25.0, fps_text: "25/1".into(), duration: 40.0, n: 1000, audio: false, full_range: false };
+        let v = VideoInfo { path: String::new(), w: 2, h: 2, fps: 25.0, fps_text: "25/1".into(), duration: 40.0, n: 1000, audio: false, full_range: false, bars: None, full_w: 0 };
         assert_eq!(c.film_rate_text(&v), "18/1");
     }
 }

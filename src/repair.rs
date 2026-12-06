@@ -50,6 +50,10 @@ pub struct RepairSettings {
     pub film_rate: bool,
     /// steady the picture: gate weave and camera shake
     pub stabilize: StabilizeSettings,
+    /// find black bars on the sides and process only the picture between them
+    pub side_bars: bool,
+    /// repair frame-line slips; off for a film transferred without them (only the other steps run)
+    pub repair_slips: bool,
     pub crf: u32,
     pub preset: String,
     pub gpu: bool,
@@ -82,21 +86,28 @@ impl Default for RepairSettings {
         RepairSettings {
             threshold: 0.45,
             use_model: true,
-            model_threshold: 0.5,
+            // Local evaluation (arvioi_luokitin.py): 0.45 recovers 16/17 labelled slips (94%,
+            // vs 14/17 at 0.5) with only 10.2% false accepts on slip-free transfers (8.9% at 0.5).
+            // 19:50-type picture edges are already accepted at both levels and are left to the
+            // self-check / user edits, so lowering the threshold does not make them worse.
+            model_threshold: 0.45,
             skip: vec![],
             force: vec![],
             assemble: true,
-            refine: false,
+            refine: true,
             enhance: EnhanceSettings::default(),
             auto_crop: true,
             output_dir: None,
             preserve_aspect_ratio: true,
             rotate_compare: false,
             cadence: true,
-            film_rate: false,
+            film_rate: true,
             stabilize: StabilizeSettings::default(),
-            max_crop_top_share: 0.10,
-            max_crop_bottom_share: 0.10,
+            side_bars: true,
+            repair_slips: true,
+            // the old 10 % cut away up to 108 px of the picture; most films need only a few rows
+            max_crop_top_share: 0.01,
+            max_crop_bottom_share: 0.01,
             crf: 16,
             preset: "medium".into(),
             gpu: true,
@@ -185,6 +196,8 @@ pub struct Analysis {
     pub auto_repair: Vec<bool>,
     /// the automatic seam refinement was run
     pub refined: bool,
+    /// slip repair is on: with it off no run is repaired automatically and none sets the crop
+    pub repair_slips: bool,
     /// single-frame vertical fixes outside the tracked runs (frame -> rows)
     pub frame_fixes: BTreeMap<usize, i64>,
     /// frames the classifier judged clearly normal: left as they are in runs ticked by the user
@@ -325,7 +338,8 @@ impl Analysis {
     /// `max_top_share` / `max_bottom_share` of the height is cut from that side; 0 never cuts it.
     pub fn crop(&self, auto: bool, max_top_share: f64, max_bottom_share: f64) -> Crop {
         const LINE_CONF: f32 = 0.45; // a leftover run counts when the tracker is at least this sure
-        const LINE_P: f32 = 0.25; // ...or the classifier still gives it this much
+        const LINE_P: f32 = 0.5; // ...or the classifier still judges it a slip
+        const LINE_MIN_CONF: f32 = 0.12; // ...and the tracker sees a line at all
         let h = self.info.h;
         if !auto || h < 64 {
             return Crop::default();
@@ -349,11 +363,28 @@ impl Analysis {
         // a leftover slip near the edge: not repaired, and not a random edge in the picture
         for ri in 0..self.runs.len() {
             let r = &self.runs[ri];
-            let plausible = r.confidence >= LINE_CONF || r.p.is_some_and(|p| p >= LINE_P);
-            if !plausible {
+            // a run the classifier judged is counted only when it still sees a slip in it; the
+            // heuristic confidence decides only the runs it did not judge
+            // (not when the self-check found the line to be an edge in the picture, nor when the user
+            // decided it is not a slip): a run the classifier is unsure of does not crop the whole film
+            let plausible = match r.p {
+                Some(p) => p >= LINE_P && r.confidence >= LINE_MIN_CONF && !r.p_after.is_some_and(|after| after >= p) && !(r.manual && !r.repair),
+                None => r.confidence >= LINE_CONF,
+            };
+            // with slip repair off, a run is a slip only when the user ticked it
+            if !plausible || (!self.repair_slips && !r.repair) {
                 continue;
             }
-            let left: Vec<usize> = (r.start..r.end.min(self.path.len())).filter(|&k| !self.frame_repaired(ri, k)).collect();
+            // frames of a repaired run left as they are because the classifier judged them normal
+            // have no frame line to hide
+            let normal = |k: usize| r.repair && self.keep.get(k).copied().unwrap_or(false);
+            let left: Vec<usize> = (r.start..r.end.min(self.path.len())).filter(|&k| !self.frame_repaired(ri, k) && !normal(k)).collect();
+            if std::env::var_os("SUPER8FIXER_DUMP").is_some() && !left.is_empty() {
+                let near = left.iter().map(|&k| analysis::rows_to_px(self.path[k], h)).filter(|&l| l <= cap_top as i64 || l >= (h - cap_bottom) as i64).count();
+                if near > 0 {
+                    eprintln!("crop: run {}-{} ({} frames near the edge, p {:?}, confidence {:.2})", r.start, r.end, near, r.p, r.confidence);
+                }
+            }
             // one stray frame does not crop the whole film, unless the tracker is very sure
             if left.len() < 2 && r.confidence < 0.7 && r.p.is_none_or(|p| p < 0.5) {
                 continue;
@@ -523,6 +554,74 @@ fn roll_rows(img: &[u8], row: usize, by: usize) -> Vec<u8> {
     out
 }
 
+/// Mean absolute difference between every pair of neighbouring rows (grey levels, RGB input).
+fn row_steps(img: &[u8], row: usize) -> Vec<f32> {
+    let n = img.len() / row.max(1);
+    let mut out = Vec::with_capacity(n.saturating_sub(1));
+    for y in 0..n.saturating_sub(1) {
+        let (a, b) = (&img[y * row..(y + 1) * row], &img[(y + 1) * row..(y + 2) * row]);
+        let s: u32 = a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y) as u32).sum();
+        out.push(s as f32 / row as f32);
+    }
+    out
+}
+
+/// Strength of the strongest horizontal seam in the picture, leaving `edge` rows at the top and
+/// bottom out (the rows a repair wraps to the edges).
+pub fn seam_strength(img: &[u8], row: usize, edge: usize) -> f32 {
+    let st = row_steps(img, row);
+    let end = st.len().saturating_sub(edge);
+    st.iter().take(end).skip(edge).fold(0.0, |m, &v| m.max(v))
+}
+
+/// Strength of the strongest row step within `radius` rows of `at`.
+pub fn seam_at(img: &[u8], row: usize, at: usize, radius: usize) -> f32 {
+    let st = row_steps(img, row);
+    let a = at.saturating_sub(radius);
+    let b = (at + radius + 1).min(st.len());
+    if a >= b {
+        return 0.0;
+    }
+    st[a..b].iter().fold(0.0, |m, &v| m.max(v))
+}
+
+/// A run's frame line counts as the strongest step of its picture at this share of the maximum.
+const SEAM_LINE_SHARE: f32 = 0.7;
+/// The seam counts as kept when the strongest step after the roll is this share of the line step.
+const SEAM_KEEP: f32 = 0.85;
+
+/// The seam at the tracked line, before and after the roll, for one frame: (line step,
+/// strongest step after the roll). None when the line is not the strongest step of the picture
+/// (then the numbers say nothing) or the seam is too weak to measure.
+fn seam_of_roll(frame: &[u8], row: usize, line_row: usize, rolled: &[u8], edge: usize) -> Option<(f32, f32)> {
+    let max_before = seam_strength(frame, row, edge);
+    if max_before < 3.0 {
+        return None;
+    }
+    let at_line = seam_at(frame, row, line_row, 2);
+    if at_line < SEAM_LINE_SHARE * max_before {
+        return None;
+    }
+    Some((at_line, seam_strength(rolled, row, edge)))
+}
+
+/// Whether the seam clearly stayed after the roll: the median of the after/before ratios of the
+/// sampled frames is at least `SEAM_KEEP`. Returns (median ratio, median line step before, median
+/// step after). None when no frame could be measured.
+fn seam_residual(pairs: &mut [(f32, f32)]) -> Option<(f32, f32, f32)> {
+    if pairs.is_empty() {
+        return None;
+    }
+    let mut ratio: Vec<f32> = pairs.iter().map(|&(b, a)| if b > 0.0 { a / b } else { 0.0 }).collect();
+    let mut before: Vec<f32> = pairs.iter().map(|&(b, _)| b).collect();
+    let mut after: Vec<f32> = pairs.iter().map(|&(_, a)| a).collect();
+    ratio.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    before.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    after.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let med = |v: &[f32]| v[v.len() / 2];
+    Some((med(&ratio), med(&before), med(&after)))
+}
+
 /// Replaces the top and bottom `e` rows with the nearest row inside.
 fn fill_edges(img: &mut [u8], row: usize, e: usize) {
     let n = img.len() / row.max(1);
@@ -576,7 +675,7 @@ pub fn read_small(v: &VideoInfo, indices: &BTreeSet<usize>) -> Result<HashMap<us
         return Ok(out);
     };
     let filter = format!("scale={}:{}:flags=area", model::MW, model::MH);
-    let mut r = Reader::new(&v.path, Some(&filter), "rgb24", model::MW * model::MH * 3, None, Some(last + 1))?;
+    let mut r = Reader::new(v, Some(&filter), "rgb24", model::MW * model::MH * 3, None, Some(last + 1))?;
     let mut i = 0;
     while let Some(b) = r.next_frame() {
         if indices.contains(&i) {
@@ -594,9 +693,37 @@ pub fn read_small(v: &VideoInfo, indices: &BTreeSet<usize>) -> Result<HashMap<us
     Ok(out)
 }
 
+/// Whether the rolled frames convince the self-check that the tracked line was not a frame line.
+/// The first condition is the original rule: after the repair the picture still shows a seam at
+/// least as clearly as before. The second catches a long run whose classifier score was weak to
+/// begin with while the roll still leaves a seam: the tracker locked onto an edge in the picture
+/// (a horizon, a window) instead of a slip. Verified slips are either clear before the roll or
+/// become clearly normal after it, so they survive both conditions.
+fn self_check_rejects(before: f32, after: f32, frames: usize, after_repair_p: f32) -> bool {
+    // the original rule: after the roll the picture still shows a seam at least as clearly as before
+    if after >= after_repair_p && after >= before {
+        return true;
+    }
+    // a clear opinion followed by a barely smaller one is no evidence of a repair: real slips
+    // drop far (they become normal), an edge in the picture hardly changes
+    if before >= 0.7 && after >= after_repair_p && after >= before - 0.25 {
+        return true;
+    }
+    // a long run whose classifier score was weak to begin with while the roll still leaves a seam
+    frames > 100 && before < 0.7 && after >= 0.35
+}
+
 pub fn analyze(video: &str, a: &RepairSettings) -> Result<Analysis> {
     ensure_output_dir(a.output_dir.as_deref())?;
-    let v = VideoInfo::read(video)?;
+    let mut v = VideoInfo::read(video)?;
+    if a.side_bars {
+        if let Some((x, w)) = crate::video::detect_side_bars(&v) {
+            crate::log(&format!(
+                "Black bars on the sides: only the picture between them ({w} px from x = {x}) is processed; the bars are put back in the repaired video."
+            ));
+            v.use_bars(x, w);
+        }
+    }
     crate::log(&format!(
         "Video: {}x{}, {:.3} fps, {:.1} min, audio: {}",
         v.w,
@@ -738,25 +865,64 @@ pub fn analyze(video: &str, a: &RepairSettings) -> Result<Analysis> {
             if rolled.is_empty() {
                 continue;
             }
+            // independent check: does the seam at the tracked line actually go away when the
+            // repair rolls it to the edge? The classifier can be wrong about an edge in the
+            // picture; a row step that stays is direct evidence that nothing was repaired.
+            let edge = model::MH * 6 / 100;
+            let mut seams: Vec<(f32, f32)> = Vec::new();
+            for (&k, rframe) in idx.iter().zip(&rolled) {
+                let Some(f) = frames.get(&k) else { continue };
+                let line_row = ((path[k] as f64 * model::MH as f64 / AH as f64).round() as usize).min(model::MH - 1);
+                if let Some(pair) = seam_of_roll(f, model::MW * 3, line_row, rframe, edge) {
+                    seams.push(pair);
+                }
+            }
+            let seam = seam_residual(&mut seams);
             let p = c.predict(&rolled)?;
             let after = c.calibrate(p.iter().map(|&x| x as f64).sum::<f64>() as f32 / p.len() as f32);
             r.p_after = Some(after);
-            // the repair must make the frames look more normal: when the classifier is at least as
-            // sure of a slip after the roll as before it, the tracked line is not the frame line
-            if after >= a.after_repair_p && r.p.is_some_and(|before| after >= before) {
+            // the repair must make the frames look more normal: a seam that stays visible, or a
+            // long run whose score was weak even before the roll, is an edge in the picture
+            let seam_note = seam.map(|(_, b, a)| format!("seam {b:.0} -> {a:.0}"));
+            if self_check_rejects(r.p.unwrap(), after, r.end - r.start, a.after_repair_p) {
                 r.repair = false;
-                r.note = format!("not repaired: rolled as the repair would, the picture still has a seam (p {after:.2}): an edge in the picture, not a frame line");
+                r.note = match &seam_note {
+                    Some(s) => format!("not repaired: rolled as the repair would, the picture still has a seam (p {after:.2}, {s}): an edge in the picture, not a frame line"),
+                    None => format!("not repaired: rolled as the repair would, the picture still has a seam (p {after:.2}): an edge in the picture, not a frame line"),
+                };
                 undone += 1;
+            } else if a.after_repair_p < 1.0 {
+                if let Some((ratio, b, af)) = seam {
+                    if ratio >= SEAM_KEEP {
+                        r.repair = false;
+                        r.note = format!("not repaired: the seam at the line stayed after the roll ({b:.0} -> {af:.0} row step): an edge in the picture, not a frame line");
+                        undone += 1;
+                    }
+                }
+            }
+            if r.repair && r.note.is_empty() {
+                if let Some(s) = seam_note {
+                    r.note = s;
+                }
             }
         }
         if undone > 0 {
             crate::log(&format!("{undone} runs left unrepaired: after the repair they would still show a seam, so the tracked line is an edge in the picture."));
         }
     }
+    if !a.repair_slips {
+        for r in d.runs.iter_mut() {
+            if r.repair && !analysis::overlaps(r.start, r.end, &force) {
+                r.repair = false;
+                r.note = "slip repair is off".into();
+            }
+        }
+        crate::log("Slip repair is off: no run is repaired unless you tick it.");
+    }
     let auto_repair = d.runs.iter().map(|r| r.repair).collect();
     let edits = d.runs.iter().map(RunEdit::for_run).collect();
     let mut an =
-        Analysis { info: v, path, runs: d.runs, reference: d.reference, auto_adjust: vec![0; n], edits, auto_repair, refined: a.refine, keep, frame_fixes: BTreeMap::new(), cadence };
+        Analysis { info: v, path, runs: d.runs, reference: d.reference, auto_adjust: vec![0; n], edits, auto_repair, refined: a.refine, keep, frame_fixes: BTreeMap::new(), cadence, repair_slips: a.repair_slips };
     if a.refine && !an.runs.is_empty() {
         crate::log("Refining the seam positions against neighbouring frames...");
         let jobs: Vec<(usize, usize, Vec<usize>)> = an
@@ -862,7 +1028,7 @@ fn process(
     let read_from = lead.saturating_sub(NEIGHBOURS);
     let read_to = end.map_or(film.len(), |e| (e + reach + NEIGHBOURS).min(film.len()));
     let mut video_frame = film.first.get(read_from).copied().unwrap_or(0);
-    let mut r = Reader::new(&v.path, None, "rgb24", size, seek_time(video_frame, v.fps), None)?;
+    let mut r = Reader::new(v, None, "rgb24", size, seek_time(video_frame, v.fps), None)?;
     let mut film_frame = read_from;
     // the next film frame from the reader: the repeats are skipped
     let mut next = move || -> Option<Vec<u8>> {
@@ -954,6 +1120,10 @@ fn process(
         if let Some(e) = enh.as_ref().filter(|_| a.enhance.dust) {
             crate::log(&format!("Dust and dirt: {} spots removed.", e.spots));
         }
+        if let Some(e) = enh.as_ref().filter(|_| a.enhance.denoise) {
+            let (sum, n) = e.noise;
+            crate::log(&format!("Noise reduction: {n} film frames, grain and noise {:.1} gray levels on average before.", sum / n.max(1) as f64));
+        }
         if let Some(s) = &stab {
             crate::log(&s.summary());
             // development aid: SUPER8FIXER_DUMP=1 writes what the stabilizer measured and did
@@ -990,7 +1160,7 @@ pub fn preview(an: &Analysis, i: usize, a: &RepairSettings) -> Result<Preview> {
 /// Colour levels from a few frames around `i` (one entry, used for all frames).
 fn local_levels(v: &VideoInfo, i: usize) -> Result<Vec<Levels>> {
     let a = i.saturating_sub(6);
-    let mut r = Reader::new(&v.path, None, "rgb24", v.w * v.h * 3, seek_time(a, v.fps), Some(13))?;
+    let mut r = Reader::new(v, None, "rgb24", v.w * v.h * 3, seek_time(a, v.fps), Some(13))?;
     let mut f = Vec::new();
     while let Some(b) = r.next_frame() {
         f.push(b);
@@ -1057,6 +1227,10 @@ pub fn render(an: &Analysis, a: &RepairSettings, out: &str) -> Result<usize> {
     }
     // the sides are cut and the original size restored in the same encoding pass
     let filter = output_filter(v.w, v.h, h, side, a.preserve_aspect_ratio);
+    let filter = match (filter, v.pad_filter()) {
+        (Some(f), Some(p)) => Some(format!("{f},{p}")),
+        (f, p) => f.or(p),
+    };
     if a.preserve_aspect_ratio && filter.is_some() {
         crate::log(&format!("Preserve aspect ratio: the sides are cut in proportion and the picture is scaled back to {}x{}.", v.w, v.h));
     }
@@ -1170,7 +1344,7 @@ mod tests {
             duration: 1.0,
             n: 25,
             audio: false,
-            full_range: false,
+            full_range: false, bars: None, full_w: 0,
         }
     }
 
@@ -1184,6 +1358,7 @@ mod tests {
             edits: vec![],
             auto_repair: vec![],
             refined: false,
+            repair_slips: true,
             frame_fixes: BTreeMap::new(),
             keep: vec![],
             cadence: Cadence::default(),
@@ -1273,7 +1448,7 @@ mod tests {
             30..35 => 50,
             _ => 18,
         }).collect();
-        an.runs = vec![run(10, 20, line, 0.8, true, None), run(30, 35, 50, 0.9, false, Some(0.1))];
+        an.runs = vec![run(10, 20, line, 0.8, true, None), run(30, 35, 50, 0.9, false, None)];
         an.reference = vec![9, 9];
         an.auto_adjust = vec![0; 60];
         an.edits = an.runs.iter().map(RunEdit::for_run).collect();
@@ -1297,11 +1472,79 @@ mod tests {
     fn a_frame_line_that_drifts_past_the_edge_is_left_to_the_crop() {
         let mut an = edge_film(22, 18);
         assert_eq!(an.crop(true, 0.10, 0.10).top, 100);
-        assert_eq!(an.leave_to_crop(&RepairSettings::default(), &[]), 1);
+        let wide_crop = RepairSettings { max_crop_top_share: 0.10, max_crop_bottom_share: 0.10, ..RepairSettings::default() };
+        assert_eq!(an.leave_to_crop(&wide_crop, &[]), 1);
         assert!(!an.runs[0].repair && !an.auto_repair[0]);
         assert!(an.runs[0].note.starts_with("left to the crop"));
         // the crop does not grow: the line is inside the cut
         assert_eq!(an.crop(true, 0.10, 0.10).top, 100);
+    }
+
+    #[test]
+    fn a_run_the_classifier_rejected_does_not_set_the_crop() {
+        let mut an = edge_film(22, 18);
+        an.runs[0].repair = true;
+        // the deeper leftover: the tracker is sure, the classifier sees no slip
+        an.runs[1].p = Some(0.05);
+        assert!(an.crop(true, 0.10, 0.10).top < 50);
+        // ...nor one it is unsure of
+        an.runs[1].p = Some(0.45);
+        assert!(an.crop(true, 0.10, 0.10).top < 50);
+        // ...and when the classifier still sees one, it does
+        an.runs[1].p = Some(0.6);
+        assert_eq!(an.crop(true, 0.10, 0.10).top, 100);
+        // ...unless the self-check found the line to be an edge in the picture
+        an.runs[1].p_after = Some(0.7);
+        assert!(an.crop(true, 0.10, 0.10).top < 50);
+    }
+
+    #[test]
+    fn the_self_check_rejects_picture_edges_but_keeps_real_slips() {
+        // a bus window in the reference film: the seam is still visible after the roll
+        assert!(self_check_rejects(0.60, 0.75, 105, 0.5));
+        // a long run in a transfer without slips: weak evidence before, still a seam after
+        assert!(self_check_rejects(0.53, 0.49, 815, 0.5));
+        // a clear opinion that hardly changes after the roll: not a repair (the margin trades
+        // this case, a real slip the classifier is wrong about, for the false repairs at 01:33
+        // and 24:27 where after stayed at 0.86 / 0.62)
+        assert!(self_check_rejects(1.00, 0.90, 130, 0.5));
+        // verified slips: clearly a slip before, or clearly normal after the roll
+        assert!(!self_check_rejects(0.91, 0.30, 54, 0.5));
+        assert!(!self_check_rejects(0.88, 0.01, 113, 0.5));
+        // short runs are left to the classifier alone
+        assert!(!self_check_rejects(0.60, 0.40, 10, 0.5));
+    }
+
+    #[test]
+    fn the_seam_check_measures_the_row_step() {
+        // 8 rows x 2 px grey picture: a step of 40 levels at row 4
+        let row = 2;
+        let mut img = vec![100u8; 8 * row * 3];
+        for y in 4..8 {
+            for x in 0..row * 3 {
+                img[y * row * 3 + x] = 140;
+            }
+        }
+        assert!((seam_strength(&img, row * 3, 1) - 40.0).abs() < 0.01);
+        assert!((seam_at(&img, row * 3, 4, 1) - 40.0).abs() < 0.01);
+        assert_eq!(seam_at(&img, row * 3, 1, 1), 0.0);
+        // with no step at all there is no seam
+        assert_eq!(seam_strength(&vec![100u8; 8 * row * 3], row * 3, 1), 0.0);
+    }
+
+    #[test]
+    fn a_seam_that_stays_after_the_roll_is_recognised() {
+        // the line went to the edge: the strongest step fell to a quarter
+        let mut fixed = vec![(40.0, 10.0), (36.0, 8.0), (44.0, 12.0)];
+        let (ratio, b, a) = seam_residual(&mut fixed).unwrap();
+        assert!((ratio - 0.25).abs() < 0.01 && b == 40.0 && a == 10.0);
+        assert!(ratio < SEAM_KEEP);
+        // an edge in the picture: the step stayed
+        let mut kept = vec![(40.0, 38.0), (36.0, 36.0), (44.0, 40.0)];
+        let (ratio, _, _) = seam_residual(&mut kept).unwrap();
+        assert!(ratio >= SEAM_KEEP);
+        // nothing measurable
+        assert!(seam_residual(&mut []).is_none());
     }
 
     #[test]
