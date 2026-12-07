@@ -1,4 +1,4 @@
-//! Video input and output through ffmpeg (raw frames over pipes; audio is copied from the source).
+﻿//! Video input and output through ffmpeg (raw frames over pipes; audio is copied from the source).
 
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
@@ -187,8 +187,10 @@ impl VideoInfo {
     }
 
     /// ffmpeg filter that puts the bars back around a written frame (`out_w` x `out_h`), centred.
-    pub fn pad_filter(&self) -> Option<String> {
-        self.bars.map(|_| format!("pad={}:{}:(ow-iw)/2:(oh-ih)/2:black", self.full_w, self.h))
+    /// `scale` is the output upscale factor (the frame was scaled by it already).
+    pub fn pad_filter(&self, scale: usize) -> Option<String> {
+        let s = scale.clamp(1, 4);
+        self.bars.map(|_| format!("pad={}:{}:(ow-iw)/2:(oh-ih)/2:black", self.full_w * s, self.h * s))
     }
 }
 
@@ -388,11 +390,12 @@ mod tests {
     fn the_bars_are_cut_on_reading_and_put_back_on_writing() {
         let mut v = VideoInfo { path: String::new(), w: 1920, h: 1080, fps: 17.0, fps_text: "17/1".into(), duration: 1.0, n: 17, audio: false, full_range: false, bars: None, full_w: 1920 };
         assert_eq!(v.bar_filter(), None);
-        assert_eq!(v.pad_filter(), None);
+        assert_eq!(v.pad_filter(1), None);
         v.use_bars(234, 1452);
         assert_eq!(v.w, 1452);
         assert_eq!(v.bar_filter().as_deref(), Some("crop=1452:1080:234:0"));
-        assert_eq!(v.pad_filter().as_deref(), Some("pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black"));
+        assert_eq!(v.pad_filter(1).as_deref(), Some("pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black"));
+        assert_eq!(v.pad_filter(2).as_deref(), Some("pad=3840:2160:(ow-iw)/2:(oh-ih)/2:black"));
     }
 
     #[test]

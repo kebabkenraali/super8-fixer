@@ -1,4 +1,4 @@
-//! Repair pipeline: analysis -> classifier -> decisions -> seam refinement -> user edits -> report
+﻿//! Repair pipeline: analysis -> classifier -> decisions -> seam refinement -> user edits -> report
 //! -> rendering.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -82,6 +82,10 @@ pub struct RepairSettings {
     /// which classifier model to use (a path, or a name inside the models folder); None = the
     /// personal model if present, else the shipped one
     pub classifier: Option<String>,
+    /// the output is scaled up by this factor after the crop (1 = the original size)
+    pub scale: usize,
+    /// frames written for every film frame (2 = one interpolated frame in between, 1 = off)
+    pub smooth: usize,
 }
 
 impl Default for RepairSettings {
@@ -125,6 +129,8 @@ impl Default for RepairSettings {
             edge_confidence: 0.55,
             after_repair_p: 0.5,
             classifier: None,
+            scale: 1,
+            smooth: 1,
         }
     }
 }
@@ -341,6 +347,16 @@ impl Analysis {
     /// like a frame line. A tracked edge in the picture (a horizon) does not set the cut. At most
     /// `max_top_share` / `max_bottom_share` of the height is cut from that side; 0 never cuts it.
     pub fn crop(&self, auto: bool, max_top_share: f64, max_bottom_share: f64) -> Crop {
+        self.crop_with(auto, max_top_share, max_bottom_share, true)
+    }
+
+    /// The crop from the normal frame line of the gate alone, without the leftover slips (for the
+    /// report: the difference to `crop` is what the unrepaired slips cost in picture).
+    pub fn crop_gate(&self, auto: bool, max_top_share: f64, max_bottom_share: f64) -> Crop {
+        self.crop_with(auto, max_top_share, max_bottom_share, false)
+    }
+
+    fn crop_with(&self, auto: bool, max_top_share: f64, max_bottom_share: f64, include_runs: bool) -> Crop {
         const LINE_CONF: f32 = 0.45; // a leftover run counts when the tracker is at least this sure
         const LINE_P: f32 = 0.5; // ...or the classifier still judges it a slip
         const LINE_MIN_CONF: f32 = 0.12; // ...and the tracker sees a line at all
@@ -365,7 +381,8 @@ impl Analysis {
             rows.push(v[v.len() / 2]);
         }
         // a leftover slip near the edge: not repaired, and not a random edge in the picture
-        for ri in 0..self.runs.len() {
+        let counted = if include_runs { self.runs.len() } else { 0 };
+        for ri in 0..counted {
             let r = &self.runs[ri];
             // a run the classifier judged is counted only when it still sees a slip in it; the
             // heuristic confidence decides only the runs it did not judge
@@ -965,7 +982,16 @@ pub fn analyze(video: &str, a: &RepairSettings) -> Result<Analysis> {
         if c.is_off() {
             crate::log("Auto crop: the frame line stays at the edge, nothing to cut.");
         } else {
-            crate::log(&format!("Auto crop: top {} px, bottom {} px (output {}x{}).", c.top, c.bottom, an.info.w, an.out_h(c)));
+            let g = an.crop_gate(true, a.max_crop_top_share, a.max_crop_bottom_share);
+            crate::log(&format!(
+                "Auto crop: top {} px ({} from leftover slips), bottom {} px ({} from leftover slips), output {}x{}.",
+                c.top,
+                c.top.saturating_sub(g.top),
+                c.bottom,
+                c.bottom.saturating_sub(g.bottom),
+                an.info.w,
+                an.out_h(c)
+            ));
         }
     }
     let (nr, nf) = an.repaired_count();
@@ -973,9 +999,19 @@ pub fn analyze(video: &str, a: &RepairSettings) -> Result<Analysis> {
     analysis::report(Path::new(&rep), &an.runs, an.info.fps)?;
     if a.auto_crop {
         let c = an.crop(true, a.max_crop_top_share, a.max_crop_bottom_share);
+        let g = an.crop_gate(true, a.max_crop_top_share, a.max_crop_bottom_share);
         if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&rep) {
             use std::io::Write;
-            let _ = writeln!(f, "auto crop: top {} px, bottom {} px, output {}x{}", c.top, c.bottom, an.info.w, an.out_h(c));
+            let _ = writeln!(
+                f,
+                "auto crop: top {} px ({} from leftover slips), bottom {} px ({} from leftover slips), output {}x{}",
+                c.top,
+                c.top.saturating_sub(g.top),
+                c.bottom,
+                c.bottom.saturating_sub(g.bottom),
+                an.info.w,
+                an.out_h(c)
+            );
         }
     }
     crate::log(&format!("Found {} runs where the frame line is away from the edge; repairing {nr} runs ({nf} frames). Report: {rep}", an.runs.len()));
@@ -1222,16 +1258,32 @@ pub fn render(an: &Analysis, a: &RepairSettings, out: &str) -> Result<usize> {
     let mut ov = v.clone();
     ov.h = h;
     // the film's own rate: only the film frames are written, the length stays the same
-    let film_rate = a.film_rate && film.len() < an.path.len();
+    let smooth = a.smooth.clamp(1, 4);
+    let film_rate = (a.film_rate || smooth > 1) && film.len() <= an.path.len();
     if film_rate {
         ov.fps_text = an.cadence.film_rate_text(v);
+        ov.fps = an.cadence.film_fps(v.fps);
+        if smooth > 1 {
+            ov.fps_text = times_text(&ov.fps_text, smooth);
+            ov.fps *= smooth as f64;
+        }
         crate::log(&format!("Frame rate: the film's own {:.2} fps, without the repeated frames ({}).", an.cadence.film_fps(v.fps), ov.fps_text));
     } else if film.len() < an.path.len() {
         crate::log(&format!("Frame rate: {:.2} fps as in the video; the {} film frames are processed once and the repeats are put back.", v.fps, film.len()));
     }
+    let mut interp = if smooth > 1 { crate::rife::Rife::load(a.gpu)? } else { None };
+    if smooth > 1 && interp.is_none() {
+        anyhow::bail!(
+            "Frame interpolation needs models\\{}: put a RIFE ONNX model there (see the README) or leave --smooth at 1.",
+            crate::rife::RIFE_FILE
+        );
+    }
+    if smooth > 1 {
+        crate::log(&format!("Interpolation: {} frames per film frame at {:.2} fps.", smooth, ov.fps));
+    }
     // the sides are cut and the original size restored in the same encoding pass
-    let filter = output_filter(v.w, v.h, h, side, a.preserve_aspect_ratio);
-    let filter = match (filter, v.pad_filter()) {
+    let filter = output_filter(v.w, v.h, h, side, a.preserve_aspect_ratio, a.scale);
+    let filter = match (filter, v.pad_filter(a.scale)) {
         (Some(f), Some(p)) => Some(format!("{f},{p}")),
         (f, p) => f.or(p),
     };
@@ -1240,13 +1292,25 @@ pub fn render(an: &Analysis, a: &RepairSettings, out: &str) -> Result<usize> {
     }
     let mut w = Writer::new(out, &ov, a.crf, &a.preset, v.audio.then_some(v.path.as_str()), filter.as_deref())?;
     let mut written = 0usize;
+    let mut prev: Option<Vec<u8>> = None;
     process(an, a, &film, 0, None, (levels, 0), true, Some("Rendering"), |u, _, f| {
         let img = cut(&f, v.w, c.top, h);
         let times = if film_rate { usize::from(!an.cadence.drop[film.first[u]]) } else { film.copies(u).len() };
+        // interpolated frames between the previous film frame and this one
+        if smooth > 1 {
+            if let (Some(r), Some(p)) = (interp.as_mut(), prev.as_ref()) {
+                for j in 1..smooth {
+                    let mid = r.between(p, &img, v.w, h, j as f32 / smooth as f32)?;
+                    w.write(&mid)?;
+                    written += 1;
+                }
+            }
+        }
         for _ in 0..times {
             w.write(&img)?;
         }
         written += times;
+        prev = Some(img.to_vec());
         Ok(())
     })?;
     w.finish()?;
@@ -1254,20 +1318,43 @@ pub fn render(an: &Analysis, a: &RepairSettings, out: &str) -> Result<usize> {
     Ok(written)
 }
 
+/// "a/b" times `n` -> "a*n/b" (the frame rate of interpolated output).
+fn times_text(t: &str, n: usize) -> String {
+    let mut f = t.split('/');
+    let a: u64 = f.next().and_then(|x| x.parse().ok()).unwrap_or(25);
+    let b: u64 = f.next().and_then(|x| x.parse().ok()).unwrap_or(1).max(1);
+    format!("{}/{}", a * n as u64, b)
+}
+
 /// ffmpeg filter for a `w` x `out_h` picture (rows cut from the top and bottom of a `w` x `h`
 /// frame). `side` columns are cut from both sides in any case (the stabilization border). With
 /// `preserve` the sides are cut in the same proportion as the height and the picture is scaled
-/// back to `w` x `h`, so nothing is distorted. None when there is nothing to do.
-pub fn output_filter(w: usize, h: usize, out_h: usize, side: usize, preserve: bool) -> Option<String> {
+/// back to `w` x `h`, so nothing is distorted. `scale` > 1 enlarges the result by that factor
+/// (lanczos: no new detail, but a bigger picture for a projector or a TV). None when there is
+/// nothing to do.
+pub fn output_filter(w: usize, h: usize, out_h: usize, side: usize, preserve: bool, scale: usize) -> Option<String> {
     let widest = w.saturating_sub(2 * side).max(2);
-    if preserve && out_h < h && h > 0 {
-        let cw = (((out_h as f64 * w as f64 / h as f64).round() as usize) / 2 * 2).clamp(2, widest);
-        Some(format!("crop={cw}:{out_h}:{}:0,scale={w}:{h}:flags=lanczos,setsar=1", (w - cw) / 2))
-    } else if side > 0 {
-        Some(format!("crop={widest}:{out_h}:{side}:0"))
+    let s = scale.clamp(1, 4);
+    // the picture is cropped to this size first
+    let (cw, ch) = if preserve && out_h < h && h > 0 {
+        ((((out_h as f64 * w as f64 / h as f64).round() as usize) / 2 * 2).clamp(2, widest), out_h)
     } else {
-        None
+        (widest, out_h)
+    };
+    // the size shown: the original size with preserve, otherwise the cropped size; scaled once
+    let (dw, dh) = if preserve && out_h < h && h > 0 { (w, h) } else { (cw, ch) };
+    let (tw, th) = if s > 1 { ((dw * s + 1) & !1, (dh * s + 1) & !1) } else { (dw, dh) }; // even, for x264
+    let mut f = String::new();
+    if cw < w {
+        f = format!("crop={cw}:{ch}:{}:0", (w - cw) / 2);
     }
+    if tw != cw || th != ch {
+        if !f.is_empty() {
+            f.push(',');
+        }
+        f += &format!("scale={tw}:{th}:flags=lanczos,setsar=1");
+    }
+    (!f.is_empty()).then_some(f)
 }
 
 /// A side-by-side video: the original on the left, the result on the right. With `seconds` a clip
@@ -1400,6 +1487,23 @@ mod tests {
     }
 
     #[test]
+    fn the_report_shows_how_much_of_the_crop_comes_from_leftover_slips() {
+        let mut an = analysis(1000);
+        an.reference.push(30); // the normal gate line, about 56 px from the top
+        an.path = vec![line(70); 10]; // an unrepaired run, deeper in the picture
+        an.runs = vec![Run { start: 0, end: 10, confidence: 0.9, position: line(70), repair: false, p: Some(0.9), manual: false, splice: None, note: String::new(), p_after: None }];
+        an.edits = vec![RunEdit::default()];
+        an.auto_repair = vec![false];
+        an.keep = vec![false; 10];
+        let c = an.crop(true, 0.10, 0.10);
+        let g = an.crop_gate(true, 0.10, 0.10);
+        assert!((70..=80).contains(&g.top), "gate = {}", g.top);
+        assert!(c.top > g.top, "crop {} gate {}", c.top, g.top);
+        // nearly the whole cut comes from the leftover slip
+        assert!(c.top - g.top >= 10, "crop {} gate {}", c.top, g.top);
+    }
+
+    #[test]
     fn a_zero_share_never_cuts_that_side() {
         let mut an = analysis(1000);
         an.reference.push(0); // the frame line exactly at the top edge
@@ -1420,21 +1524,24 @@ mod tests {
 
     #[test]
     fn output_filter_cuts_the_sides_in_proportion_and_restores_the_size() {
-        assert_eq!(output_filter(1440, 1080, 1080, 0, true), None);
+        assert_eq!(output_filter(1440, 1080, 1080, 0, true, 1), None);
         // 1034 / 1080 of the width: 1378.67 -> 1378 (even), centred
-        assert_eq!(output_filter(1440, 1080, 1034, 0, true).as_deref(), Some("crop=1378:1034:31:0,scale=1440:1080:flags=lanczos,setsar=1"));
-        assert_eq!(output_filter(1920, 1080, 876, 0, true).as_deref(), Some("crop=1556:876:182:0,scale=1920:1080:flags=lanczos,setsar=1"));
-        assert_eq!(output_filter(1440, 1080, 1034, 0, false), None);
+        assert_eq!(output_filter(1440, 1080, 1034, 0, true, 1).as_deref(), Some("crop=1378:1034:31:0,scale=1440:1080:flags=lanczos,setsar=1"));
+        assert_eq!(output_filter(1920, 1080, 876, 0, true, 1).as_deref(), Some("crop=1556:876:182:0,scale=1920:1080:flags=lanczos,setsar=1"));
+        assert_eq!(output_filter(1440, 1080, 1034, 0, false, 1), None);
     }
 
     #[test]
     fn output_filter_cuts_the_stabilization_border_from_the_sides() {
         // 2 % border: 22 rows from the top and the bottom, 28 columns from both sides
-        assert_eq!(output_filter(1440, 1080, 1036, 28, false).as_deref(), Some("crop=1384:1036:28:0"));
+        assert_eq!(output_filter(1440, 1080, 1036, 28, false, 1).as_deref(), Some("crop=1384:1036:28:0"));
         // in proportion the sides lose 30 columns each, which covers the border
-        assert_eq!(output_filter(1440, 1080, 1036, 28, true).as_deref(), Some("crop=1380:1036:30:0,scale=1440:1080:flags=lanczos,setsar=1"));
+        assert_eq!(output_filter(1440, 1080, 1036, 28, true, 1).as_deref(), Some("crop=1380:1036:30:0,scale=1440:1080:flags=lanczos,setsar=1"));
         // the proportional cut is never narrower than the border
-        assert_eq!(output_filter(1440, 1080, 1078, 28, true).as_deref(), Some("crop=1384:1078:28:0,scale=1440:1080:flags=lanczos,setsar=1"));
+        assert_eq!(output_filter(1440, 1080, 1078, 28, true, 1).as_deref(), Some("crop=1384:1078:28:0,scale=1440:1080:flags=lanczos,setsar=1"));
+        // a 2x upscale: one scale step, even sizes
+        assert_eq!(output_filter(1440, 1080, 1034, 0, true, 2).as_deref(), Some("crop=1378:1034:31:0,scale=2880:2160:flags=lanczos,setsar=1"));
+        assert_eq!(output_filter(1440, 1080, 1036, 28, false, 2).as_deref(), Some("crop=1384:1036:28:0,scale=2768:2072:flags=lanczos,setsar=1"));
     }
 
     fn run(start: usize, end: usize, position: i32, confidence: f32, repair: bool, p: Option<f32>) -> Run {

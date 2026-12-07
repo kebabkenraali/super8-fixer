@@ -23,6 +23,14 @@ A local Windows application (GUI + command line) for repairing digitized **Super
 
 *Earlier before/after example (emulated slips created from Prelinger Archives source material).*
 
+## What's new in 1.6.1
+
+- **Splice frames are matched in brightness**: a frame replaced at a splice takes the exposure of the frame it replaces, so the replacement does not jump (measured on a test film: result luma 104.6 -> 96.8 where the original is 96.6).
+- **Choose the classifier model** (`--classifier NAME`, or the *Classifier model* field in the window): a conservative model for a film transferred without slips, a sensitive one for a film with many slips.
+- **The auto crop report shows its source**: how much of the cut on each side comes from leftover slips rather than the normal gate line.
+- **Upscale the output** (`--scale N`, 1 to 4): the repaired picture is enlarged with lanczos (no new detail is invented) - useful for a projector or a TV.
+- **Frame interpolation** (`--smooth N`, 1 to 4): writes N−1 interpolated frames between film frames using the RIFE v4.25 ONNX model, raising the output rate (e.g. 18 fps → 36/54/72 fps) for smooth playback on modern displays. The model (`models/rife_v425lite.onnx`, MIT licensed) must be present; without it `--smooth > 1` gives a clear error.
+
 ## What's new in 1.6.0
 
 - **Works on the real film frames**: film shot at 16-24 frames per second is usually digitized into
@@ -279,6 +287,12 @@ stay next to the source video.
 `--classifier NAME` chooses the slip classifier model (a file, or a name inside the `models`
 folder; the window has the same field). A film transferred without slips does better with a
 conservative model, a film with many slips with a sensitive one.
+
+`--scale N` (1 to 4) enlarges the written picture by that factor after the crop (lanczos; no new
+detail is invented).
+`--smooth N` (1 to 4) writes N−1 interpolated frames between every two film frames (e.g. 2 inserts an
+interpolated frame) using the RIFE ONNX model; only when `--smooth > 1` and the model file exists,
+otherwise `--smooth` is ignored (default 1 = no interpolation).
 
 ## Building from source
 

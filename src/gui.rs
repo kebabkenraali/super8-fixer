@@ -1272,8 +1272,18 @@ mod tests {
     fn old_settings_files_get_an_empty_output_folder() {
         let s: Settings = serde_json::from_str("{}").unwrap();
         assert!(s.output_dir.is_empty());
+        assert!(s.classifier.is_empty());
         assert!(s.auto_crop);
         assert!(!s.rotate_compare);
+    }
+
+    #[test]
+    fn the_chosen_classifier_reaches_the_repair() {
+        let mut s: Settings = serde_json::from_str(r#"{"classifier":"slip_classifier_kf_v2.onnx"}"#).unwrap();
+        assert_eq!(s.repair().classifier.as_deref(), Some("slip_classifier_kf_v2.onnx"));
+        // an empty field means the shipped model (or a personal one)
+        s.classifier = "   ".into();
+        assert_eq!(s.repair().classifier, None);
     }
 
     #[test]

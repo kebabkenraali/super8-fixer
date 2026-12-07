@@ -443,12 +443,12 @@ pub fn repair_frame(fr: &[u8], k: Size, job: FrameJob, neighbours: &[(Option<&[u
             }
         }
     }
-    drop(cand);
-    // if a band still came along with the candidate, fill it
-    if let Some(r) = dark_band(&res, k, s - BAND_RANGE, s + BAND_RANGE) {
-        fill_band(&mut res, k, r);
-    }
-    res
+drop(cand);
+// if a band still came along with the candidate, fill it
+if let Some(r) = dark_band(&res, k, s - BAND_RANGE, s + BAND_RANGE) {
+    fill_band(&mut res, k, r);
+}
+res
 }
 
 /// Per-channel gain that brings `src` closer to the brightness of `dst`, clamped so that a frame

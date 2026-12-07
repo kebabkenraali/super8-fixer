@@ -1,4 +1,4 @@
-//! The slip classifier (models\slip_classifier.onnx) on ONNX Runtime: DirectML GPU, CPU as fallback.
+﻿//! The slip classifier (models\slip_classifier.onnx) on ONNX Runtime: DirectML GPU, CPU as fallback.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -24,7 +24,7 @@ fn environment() -> Result<&'static ort::environment::Environment> {
         .map_err(|e| anyhow!("ONNX Runtime did not start: {e}"))
 }
 
-fn create_session(path: &PathBuf, gpu: bool) -> Result<Session> {
+pub(crate) fn create_session(path: &PathBuf, gpu: bool) -> Result<Session> {
     let mut b = Session::builder(environment()?)?;
     if gpu {
         b = b

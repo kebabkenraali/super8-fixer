@@ -1,4 +1,4 @@
-//! Super8 Fixer: repairs frame-line slips in digitized Super 8 / 8 mm film, removes dust and dirt
+﻿//! Super8 Fixer: repairs frame-line slips in digitized Super 8 / 8 mm film, removes dust and dirt
 //! and restores faded colours, as a native Windows application. Without arguments (or with a video
 //! file as the only argument) the window opens; command line:
 //!   Super8Fixer.exe {repair|compare} VIDEO [options]
@@ -14,6 +14,7 @@ mod gui;
 mod model;
 mod refine;
 mod repair;
+mod rife;
 mod stabilize;
 mod video;
 
@@ -143,6 +144,10 @@ Repair:
   --classifier NAME      use this slip classifier model (a file, or a name in the models folder)
                          instead of the shipped one. A film without slips does better with a
                          conservative model, a film with many slips with a sensitive one.
+  --scale 1              enlarge the output by this factor after the crop (1 .. 4). Lanczos: the
+                         picture gets bigger, no new detail is invented.
+  --smooth 1             frames written per film frame (1 .. 4): 2 inserts an interpolated frame
+                         between every two (RIFE model in the models folder, writes at the film rate)
   --no-slips             do not repair frame-line slips (a film transferred without them): only
                          dust, colours, stabilization and the other picture steps
   --repair-only          repair slips only: no dust, colours, denoise, flicker, debanding, crop or
@@ -268,6 +273,8 @@ fn command_line(args: Vec<String>) -> Result<()> {
         edge_confidence: a.number("--edge-confidence", 0.55f32)?,
         after_repair_p: a.number("--after-repair-p", 0.5f32)?,
         classifier: a.value("--classifier"),
+        scale: a.number("--scale", 1usize)?,
+        smooth: a.number("--smooth", 1usize)?,
     };
     // a second pass on an already processed video: only the slip repair, nothing that would be
     // applied twice (colours, stabilization, crop, dust) or re-encoded for nothing
