@@ -451,6 +451,28 @@ pub fn repair_frame(fr: &[u8], k: Size, job: FrameJob, neighbours: &[(Option<&[u
     res
 }
 
+/// Per-channel gain that brings `src` closer to the brightness of `dst`, clamped so that a frame
+/// from another moment of the same shot cannot be pushed too far.
+fn match_brightness(src: &mut [u8], dst: &[u8]) {
+    let mean = |d: &[u8]| -> [f64; 3] {
+        let mut m = [0f64; 3];
+        for p in d.chunks_exact(3) {
+            for (c, v) in m.iter_mut().enumerate() {
+                *v += p[c] as f64;
+            }
+        }
+        let n = (d.len() / 3).max(1) as f64;
+        [m[0] / n, m[1] / n, m[2] / n]
+    };
+    let (a, b) = (mean(src), mean(dst));
+    let gain = [0, 1, 2].map(|c| ((b[c] + 4.0) / (a[c] + 4.0)).clamp(0.75, 1.35));
+    for p in src.chunks_exact_mut(3) {
+        for c in 0..3 {
+            p[c] = (p[c] as f64 * gain[c]).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
 /// Repairs a batch of frames in parallel. `frames[i]` = video frame `start + i - NEIGHBOURS`
 /// (None outside the video); returns the frames `start..start+count`.
 pub fn repair_batch(frames: &[Option<Vec<u8>>], start: usize, count: usize, k: Size, jobs: &[FrameJob]) -> Vec<Vec<u8>> {
@@ -465,7 +487,11 @@ pub fn repair_batch(frames: &[Option<Vec<u8>>], start: usize, count: usize, k: S
             if let Some(o) = jb.replace {
                 let q = p as i64 + o;
                 if let Some(Some(f)) = (q >= 0).then(|| frames.get(q as usize)).flatten() {
-                    return f.clone();
+                    // a clean frame of the same shot replaces the splice frames, but its exposure
+                    // is from another moment: match it to the frame it replaces
+                    let mut r = f.clone();
+                    match_brightness(&mut r, cur);
+                    return r;
                 }
             }
             if jb.shift == 0 {
@@ -482,4 +508,27 @@ pub fn repair_batch(frames: &[Option<Vec<u8>>], start: usize, count: usize, k: S
             repair_frame(cur, k, jb, &neighbours)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_frame_takes_the_brightness_of_the_frame_it_replaces() {
+        let dst = vec![100u8; 16 * 3];
+        // a small difference is matched exactly (gain 104/84)
+        let mut src = vec![80u8; 16 * 3];
+        match_brightness(&mut src, &dst);
+        assert!((src[0] as i32 - 99).abs() <= 1, "{}", src[0]);
+        // a bright frame is darkened (gain 0.51 clamped to 0.75)
+        let mut bright = vec![200u8; 16 * 3];
+        match_brightness(&mut bright, &dst);
+        assert_eq!(bright[0], 150);
+        // a very dark one is lifted only to the clamp, but the gap gets smaller
+        let mut dark = vec![20u8; 16 * 3];
+        match_brightness(&mut dark, &dst);
+        assert_eq!(dark[0], 27);
+        assert!(dark[0] < 100);
+    }
 }

@@ -79,6 +79,9 @@ pub struct RepairSettings {
     /// a run is not repaired when its frames, rolled as the repair would roll them, still look
     /// like a slip to the classifier at least this much
     pub after_repair_p: f32,
+    /// which classifier model to use (a path, or a name inside the models folder); None = the
+    /// personal model if present, else the shipped one
+    pub classifier: Option<String>,
 }
 
 impl Default for RepairSettings {
@@ -121,6 +124,7 @@ impl Default for RepairSettings {
             model_min_confidence: 0.12,
             edge_confidence: 0.55,
             after_repair_p: 0.5,
+            classifier: None,
         }
     }
 }
@@ -768,7 +772,7 @@ pub fn analyze(video: &str, a: &RepairSettings) -> Result<Analysis> {
             let single: Vec<usize> = preliminary.runs.iter().flat_map(|r| (r.start..r.end).filter(|&k| zone(path[k]))).collect();
             need.extend(single.iter().copied());
             if !need.is_empty() {
-                let mut c = Classifier::load(a.gpu)?;
+                let mut c = Classifier::load(a.gpu, a.classifier.as_deref())?;
                 let frames = read_small(&v, &need)?;
                 let idx: Vec<usize> = single.iter().copied().filter(|k| frames.contains_key(k)).collect();
                 for chunk in idx.chunks(512) {

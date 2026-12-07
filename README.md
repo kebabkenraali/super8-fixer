@@ -276,6 +276,10 @@ video at the film's own frame rate; `--no-cadence` processes every video frame o
 (the GUI has the same setting in the settings panel). The edit file and the analysis cache always
 stay next to the source video.
 
+`--classifier NAME` chooses the slip classifier model (a file, or a name inside the `models`
+folder; the window has the same field). A film transferred without slips does better with a
+conservative model, a film with many slips with a sensitive one.
+
 ## Building from source
 
 Requirements: Rust 1.85 or newer (edition 2024) with the MSVC toolchain.

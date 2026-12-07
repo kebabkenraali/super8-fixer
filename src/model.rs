@@ -45,11 +45,30 @@ pub struct Classifier {
 }
 
 impl Classifier {
-    /// Loads the model on the GPU when possible, otherwise on the CPU.
-    pub fn load(gpu: bool) -> Result<Classifier> {
-        // a model fine-tuned with the user's own corrections (training\finetune_from_edits.py) wins
+    /// Loads the model on the GPU when possible, otherwise on the CPU. `chosen` overrides which
+    /// model file is used (a path, or a name inside the models folder); without it a personal model
+    /// fine-tuned with the user's own corrections (training\finetune_from_edits.py) wins.
+    pub fn load(gpu: bool, chosen: Option<&str>) -> Result<Classifier> {
         let personal = model_path(PERSONAL_FILE);
-        let p = if personal.is_file() { personal } else { model_path(MODEL_FILE) };
+        let p = match chosen.map(str::trim).filter(|c| !c.is_empty()) {
+            Some(c) => {
+                let given = PathBuf::from(c);
+                if given.is_file() {
+                    given
+                } else if !c.contains(['/', '\\']) {
+                    let in_models = model_path(c);
+                    if in_models.is_file() {
+                        in_models
+                    } else {
+                        return Err(anyhow!("Model file missing: {} (or {})", c, in_models.display()));
+                    }
+                } else {
+                    return Err(anyhow!("Model file missing: {c}"));
+                }
+            }
+            None if personal.is_file() => personal,
+            None => model_path(MODEL_FILE),
+        };
         if !p.is_file() {
             return Err(anyhow!("Model file missing: {}", p.display()));
         }

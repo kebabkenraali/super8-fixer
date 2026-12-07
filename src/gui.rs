@@ -44,6 +44,9 @@ struct Settings {
     /// folder for the report, the before/after image and the repaired video (empty = next to the video)
     #[serde(default)]
     output_dir: String,
+    /// slip classifier model to use (empty = the shipped one, or a personal model if present)
+    #[serde(default)]
+    classifier: String,
     /// scale the output back to the original aspect ratio after cropping
     #[serde(default = "default_on")]
     preserve_aspect_ratio: bool,
@@ -107,6 +110,7 @@ impl Default for Settings {
             deband: e.deband,
             auto_crop: true,
             output_dir: String::new(),
+            classifier: String::new(),
             preserve_aspect_ratio: true,
             crf: r.crf,
             max_crop_top_share: r.max_crop_top_share,
@@ -201,6 +205,7 @@ impl Settings {
             film_rate: self.film_rate,
             stabilize: StabilizeSettings { on: self.stabilize, smoothing: self.stabilize_smoothing, border: self.stabilize_border },
             output_dir: Some(self.output_dir.clone()),
+            classifier: (!self.classifier.trim().is_empty()).then(|| self.classifier.trim().to_string()),
             crf: self.crf,
             preset: self.preset.clone(),
             gpu: self.gpu,
@@ -761,6 +766,16 @@ impl App {
                 };
                 ui.label(RichText::new(note).small().color(Color32::GRAY));
             });
+            ui.horizontal(|ui| {
+                ui.label("Classifier model");
+                let w = (ui.available_width() - 150.0).max(60.0);
+                ui.add(egui::TextEdit::singleline(&mut self.s.classifier).desired_width(w).hint_text("The shipped model"));
+                if !self.s.classifier.trim().is_empty() && ui.button("Shipped model").clicked() {
+                    self.s.classifier.clear();
+                    self.s.save();
+                }
+            });
+            ui.label(RichText::new("A conservative model for a film without slips, a sensitive one for a film with many.").small().color(Color32::GRAY));
 
             // FFmpeg: check and download the latest build when missing
             if ui.button("Check / download ffmpeg").clicked() {

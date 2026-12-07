@@ -140,6 +140,9 @@ Repair:
   --after-repair-p 0.5   do not repair a run whose frames, rolled as the repair would roll them,
                          look like a slip at least this much and no less than before (1 = never undo);
                          a clear score (>= 0.7) that drops by less than 0.25 is also rejected
+  --classifier NAME      use this slip classifier model (a file, or a name in the models folder)
+                         instead of the shipped one. A film without slips does better with a
+                         conservative model, a film with many slips with a sensitive one.
   --no-slips             do not repair frame-line slips (a film transferred without them): only
                          dust, colours, stabilization and the other picture steps
   --repair-only          repair slips only: no dust, colours, denoise, flicker, debanding, crop or
@@ -264,6 +267,7 @@ fn command_line(args: Vec<String>) -> Result<()> {
         model_min_confidence: a.number("--model-min-confidence", 0.12f32)?,
         edge_confidence: a.number("--edge-confidence", 0.55f32)?,
         after_repair_p: a.number("--after-repair-p", 0.5f32)?,
+        classifier: a.value("--classifier"),
     };
     // a second pass on an already processed video: only the slip repair, nothing that would be
     // applied twice (colours, stabilization, crop, dust) or re-encoded for nothing
