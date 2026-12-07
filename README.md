@@ -9,7 +9,7 @@ A local Windows application (GUI + command line) for repairing digitized **Super
 
 **Author:** [kebabkenraali](https://github.com/kebabkenraali) (Super8 Fixer). Implementation assistance in collaboration with Claude (Anthropic AI).
 
-**[Download Super8 Fixer for Windows](https://github.com/kebabkenraali/super8-fixer/releases/latest)** (64-bit zip, about 23 MB) · [all releases](https://github.com/kebabkenraali/super8-fixer/releases)
+**[Download Super8 Fixer for Windows](https://github.com/kebabkenraali/super8-fixer/releases/latest)** (64-bit zip, about 26 MB) · [all releases](https://github.com/kebabkenraali/super8-fixer/releases)
 
 ![Super8 Fixer workflow](assets/readme_workflow.png)
 
@@ -255,9 +255,13 @@ Super8Fixer.exe repair film.mp4 --colour vivid --dust-strength 1.5
 Super8Fixer.exe repair film.mp4 --output-dir D:\repaired
 Super8Fixer.exe repair film.mp4 --max-crop-top-share 0 --max-crop-bottom-share 0.02
 Super8Fixer.exe repair film.mp4 --stabilize --film-rate
+Super8Fixer.exe repair film_repaired.mp4 --repair-only
 Super8Fixer.exe compare film.mp4 --at 10:56
 Super8Fixer.exe compare film.mp4 --all --stabilize
 ```
+
+`--repair-only` repairs slips only, for a second pass on a video that was already processed: no
+colours, stabilization, crop, dust, denoise, flicker or debanding is applied again.
 
 `--max-crop-top-share` and `--max-crop-bottom-share` (0 to 0.2, default 0.01) limit the auto crop on
 each side; `--no-crop` turns it off. `--no-preserve-aspect-ratio` keeps the cropped size instead of
