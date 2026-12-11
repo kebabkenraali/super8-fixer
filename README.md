@@ -291,8 +291,9 @@ conservative model, a film with many slips with a sensitive one.
 `--scale N` (1 to 4) enlarges the written picture by that factor after the crop (lanczos; no new
 detail is invented).
 `--smooth N` (1 to 4) writes N−1 interpolated frames between every two film frames (e.g. 2 inserts an
-interpolated frame) using the RIFE ONNX model; only when `--smooth > 1` and the model file exists,
-otherwise `--smooth` is ignored (default 1 = no interpolation).
+interpolated frame) using the RIFE ONNX model; when `--smooth > 1` and the model file is missing the
+run stops with a clear error saying where to put it (default 1 = no interpolation). The window's
+Output panel has the same two settings (**Output size**, **Frame interpolation**).
 
 ## Building from source
 

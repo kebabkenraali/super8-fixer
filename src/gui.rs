@@ -86,6 +86,12 @@ struct Settings {
     /// remove banding: long flat runs that end in a single-level step
     #[serde(default)]
     deband: bool,
+    /// enlarge the written picture by this factor after the crop (1..=4)
+    #[serde(default = "default_factor")]
+    scale: usize,
+    /// frames written for every film frame (1..=4); above 1 needs the RIFE model
+    #[serde(default = "default_smooth")]
+    smooth: usize,
 }
 
 impl Default for Settings {
@@ -125,6 +131,8 @@ impl Default for Settings {
             stabilize_smoothing: r.stabilize.smoothing,
             stabilize_border: r.stabilize.border,
             compare_seconds: default_compare_seconds(),
+            scale: r.scale,
+            smooth: r.smooth,
         }
     }
 }
@@ -137,6 +145,12 @@ fn default_denoise_strength() -> f32 {
 }
 fn default_deflicker_strength() -> f32 {
     1.0
+}
+fn default_factor() -> usize {
+    RepairSettings::default().scale
+}
+fn default_smooth() -> usize {
+    RepairSettings::default().smooth
 }
 fn default_smoothing() -> f32 {
     StabilizeSettings::default().smoothing
@@ -210,6 +224,8 @@ impl Settings {
             preset: self.preset.clone(),
             gpu: self.gpu,
             show_seam: self.show_seam,
+            scale: self.scale.clamp(1, 4),
+            smooth: self.smooth.clamp(1, 4),
             ..repair::RepairSettings::default()
         }
     }
@@ -721,6 +737,38 @@ impl App {
         ui.checkbox(&mut self.s.gpu, "Use the GPU for the classifier (DirectML)");
         ui.checkbox(&mut self.s.preserve_aspect_ratio, "Preserve aspect ratio")
             .on_hover_text("After cropping the top and the bottom, cuts the sides in the same proportion and scales the picture back to the original size, so the output keeps the size and shape of the original and nothing is stretched. Off: the output is the cropped size.");
+        ui.horizontal(|ui| {
+            ui.label("Output size");
+            let label = match self.s.scale.clamp(1, 4) {
+                2 => "2x",
+                3 => "3x",
+                4 => "4x",
+                _ => "Original size",
+            };
+            egui::ComboBox::from_id_salt("output_scale").selected_text(label).show_ui(ui, |ui| {
+                for (v, label) in [(1, "Original size"), (2, "2x"), (3, "3x"), (4, "4x")] {
+                    ui.selectable_value(&mut self.s.scale, v, label);
+                }
+            })
+            .response
+            .on_hover_text("Enlarges the written picture by this factor after the crop (lanczos; no new detail is invented).");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Frame interpolation");
+            let label = match self.s.smooth.clamp(1, 4) {
+                2 => "2 frames per film frame",
+                3 => "3 frames per film frame",
+                4 => "4 frames per film frame",
+                _ => "Off",
+            };
+            egui::ComboBox::from_id_salt("frame_smooth").selected_text(label).show_ui(ui, |ui| {
+                for (v, label) in [(1, "Off"), (2, "2 frames per film frame"), (3, "3 frames per film frame"), (4, "4 frames per film frame")] {
+                    ui.selectable_value(&mut self.s.smooth, v, label);
+                }
+            })
+            .response
+            .on_hover_text("Writes interpolated frames between film frames with the RIFE model (models\\rife_v425lite.onnx) and raises the frame rate accordingly. Above Off it needs that model file; without it the repair stops with an error.");
+        });
         ui.horizontal(|ui| {
             ui.label("Side-by-side length");
             egui::ComboBox::from_id_salt("compare_length").selected_text(compare_label(self.s.compare_seconds)).show_ui(ui, |ui| {
@@ -1284,6 +1332,25 @@ mod tests {
         // an empty field means the shipped model (or a personal one)
         s.classifier = "   ".into();
         assert_eq!(s.repair().classifier, None);
+    }
+
+    #[test]
+    fn the_chosen_output_scale_and_smooth_reach_the_repair() {
+        let mut s: Settings = serde_json::from_str(r#"{"scale":3,"smooth":4}"#).unwrap();
+        let r = s.repair();
+        assert_eq!((r.scale, r.smooth), (3, 4));
+        // values from an edited settings file are kept inside the supported range
+        s.scale = 0;
+        s.smooth = 99;
+        let r = s.repair();
+        assert_eq!((r.scale, r.smooth), (1, 4));
+    }
+
+    #[test]
+    fn older_settings_get_the_output_defaults() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!((s.scale, s.smooth), (1, 1));
+        assert_eq!((s.repair().scale, s.repair().smooth), (1, 1));
     }
 
     #[test]
